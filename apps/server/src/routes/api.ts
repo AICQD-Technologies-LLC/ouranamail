@@ -9,6 +9,7 @@ import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
+import { getServerVersion } from '../config/env.js';
 import {
   DEFAULT_TIMEZONE,
   isTooFarInPast,
@@ -99,11 +100,12 @@ export function createApiRouter(deps: {
   const router = Router();
 
   // Public health & capability metadata
+  const serverVersion = getServerVersion();
   router.get('/health', (_req, res) => {
     res.json({
       ok: true,
       name: 'OuranaMail',
-      version: '0.1.2',
+      version: serverVersion,
       public_url: process.env.OURANAMAIL_PUBLIC_URL || 'http://localhost:4545',
       admin_auth_required: Boolean(
         (adminToken ?? process.env.OURANAMAIL_ADMIN_TOKEN ?? '').trim()
@@ -610,11 +612,20 @@ export function createApiRouter(deps: {
   });
 
   router.delete('/outbox/:id', requireAdmin, (req, res) => {
-    const ok = db.deleteOutboxItem(String(req.params.id));
+    const id = String(req.params.id);
+    const existing = db.getOutboxItem(id);
+    const ok = db.deleteOutboxItem(id);
     if (!ok) {
       res.status(404).json({ error: 'Outbox item not found' });
       return;
     }
+    db.logAudit({
+      actor: req.ouranaAuth!.actor,
+      action: 'outbox.delete',
+      target_type: 'outbox',
+      target_id: id,
+      details: existing ? `Deleted outbox item to ${existing.to_addr}: ${existing.subject}` : '',
+    });
     res.json({ ok: true });
   });
 

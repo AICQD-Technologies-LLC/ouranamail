@@ -23,6 +23,6 @@
     "typecheck": "npm --workspace @ouranamail/server run typecheck && npm --workspace @ouranamail/web run typecheck"
   },
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.13.0"
   }
 }

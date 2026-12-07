@@ -412,4 +412,163 @@ describe('Audit 0.1.2 Fixes (Concurrency, Strict Timestamps, Past-Due, Retry Saf
       expect(result.stderr).toMatch(/not a loopback address/);
     });
   });
+
+  // -------------------------------------------------------------------------
+  // A1 & A3: Every MCP tool (all 9) + DELETE /api/outbox/:id writes an audit row;
+  //          /api/health and MCP initialize read version from apps/server/package.json
+  // -------------------------------------------------------------------------
+  describe('A1 & A3. Complete MCP/delete audit coverage & dynamic package version', () => {
+    it('logs one audit_logs row for every one of the 9 MCP tools and for DELETE /api/outbox/:id', async () => {
+      const acc = createMockAccount();
+      const msg = instance.db.upsertMessage({
+        account_id: acc.id,
+        folder: 'INBOX',
+        uid: 42,
+        from_addr: 'sender@example.org',
+        to_addr: acc.email,
+        subject: 'Quarterly Budget Review',
+        text_body: 'Please find the quarterly budget notes attached.',
+        is_read: false,
+        received_at: new Date().toISOString(),
+      });
+
+      const { plaintextToken: fullToken } = instance.db.createApiToken('audit-coverage-bot', [
+        'mail.read',
+        'mail.draft',
+        'mail.schedule',
+        'mail.send',
+      ]);
+
+      async function callMcpTool(id: number, name: string, toolArgs: Record<string, unknown>) {
+        const res = await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${fullToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name, arguments: toolArgs },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = await res.text();
+        expect(body).not.toContain('"isError":true');
+        return body;
+      }
+
+      const futureIso = new Date(Date.now() + 3600_000).toISOString();
+
+      // Call all 9 MCP tools once each
+      await callMcpTool(1, 'ouranamail_list_accounts', {});
+      await callMcpTool(2, 'ouranamail_list_messages', { account_id: acc.id });
+      await callMcpTool(3, 'ouranamail_search_messages', { query: 'Quarterly' });
+      await callMcpTool(4, 'ouranamail_read_message', { message_id: msg.id });
+      await callMcpTool(5, 'ouranamail_sync_account', { account_id: acc.id });
+      await callMcpTool(6, 'ouranamail_create_draft', {
+        account_id: acc.id,
+        to: 'draft@example.org',
+        subject: 'MCP Draft',
+        body_text: 'Draft body',
+      });
+      await callMcpTool(7, 'ouranamail_schedule_email', {
+        account_id: acc.id,
+        to: 'sched@example.org',
+        subject: 'MCP Scheduled',
+        body_text: 'Scheduled body',
+        scheduled_for: futureIso,
+        timezone: 'America/Chicago',
+      });
+      await callMcpTool(8, 'ouranamail_list_queue', {});
+
+      const pending = instance.db.listOutbox({ status: 'pending_approval' })[0];
+      expect(pending).toBeTruthy();
+
+      await callMcpTool(9, 'ouranamail_approve_email', {
+        outbox_id: pending.id,
+        send_now: false,
+        expected_updated_at: pending.updated_at,
+      });
+
+      const mcpLogs = instance.db
+        .listAuditLogs(50)
+        .filter((l) => l.actor === 'mcp:audit-coverage-bot');
+
+      expect(mcpLogs.length).toBe(9);
+
+      const actions = new Set(mcpLogs.map((l) => l.action));
+      expect(actions).toEqual(
+        new Set([
+          'mcp.list_accounts',
+          'mcp.list_messages',
+          'mcp.search_messages',
+          'mcp.read_message',
+          'account.sync',
+          'outbox.create_draft',
+          'outbox.proposed_schedule',
+          'mcp.list_queue',
+          'outbox.approved',
+        ])
+      );
+
+      const searchLog = mcpLogs.find((l) => l.action === 'mcp.search_messages');
+      expect(searchLog?.details).toContain('Quarterly');
+
+      const readLog = mcpLogs.find((l) => l.action === 'mcp.read_message');
+      expect(readLog?.target_id).toBe(msg.id);
+
+      // DELETE /api/outbox/:id must log outbox.delete
+      const draftItem = instance.db.listOutbox({ status: 'draft' })[0];
+      const delRes = await fetch(`${baseUrl}/api/outbox/${draftItem.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Admin-Token': 'audit-012-admin-secret' },
+      });
+      expect(delRes.status).toBe(200);
+
+      const deleteLog = instance.db
+        .listAuditLogs(20)
+        .find((l) => l.action === 'outbox.delete' && l.target_id === draftItem.id);
+      expect(deleteLog).toBeTruthy();
+    });
+
+    it('reports version dynamically from apps/server/package.json on /api/health and MCP initialize', async () => {
+      const serverPkg = JSON.parse(
+        fs.readFileSync(
+          path.resolve(getRepoRoot(), 'apps', 'server', 'package.json'),
+          'utf8'
+        )
+      ) as { version: string };
+
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { version: string };
+      expect(health.version).toBe(serverPkg.version);
+      expect(health.version).toBe('0.1.2');
+
+      const initRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'X-Admin-Token': 'audit-012-admin-secret',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'test-client', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const initBody = await initRes.text();
+      expect(initBody).toContain(`"version":"${serverPkg.version}"`);
+    });
+  });
 });

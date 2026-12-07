@@ -11,7 +11,7 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ouranamail-install-" + 
 Write-Host "`n=== OuranaMail v$Version Installer (Windows) ===" -ForegroundColor Cyan
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Write-Host "Node.js 22.12+ (recommended: Node 24 LTS) is required." -ForegroundColor Yellow
+  Write-Host "Node.js 22.13+ (recommended: Node 24 LTS) is required." -ForegroundColor Yellow
   Write-Host "Install it from https://nodejs.org/ (or run: winget install OpenJS.NodeJS.LTS) and re-run this script."
   exit 1
 }

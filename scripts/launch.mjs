@@ -14,9 +14,9 @@ const noOpen = args.has('--no-open');
 
 function checkNodeVersion() {
   const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 12)) {
+  if (major < 22 || (major === 22 && minor < 13)) {
     console.error(
-      `[OuranaMail] Node.js >= 22.12 is required (detected v${process.versions.node}).`
+      `[OuranaMail] Node.js >= 22.13.0 is required (detected v${process.versions.node}).`
     );
     console.error('Download Node.js 24 LTS from https://nodejs.org/');
     process.exit(1);

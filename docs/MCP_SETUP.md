@@ -5,7 +5,7 @@ OuranaMail exposes a standard **Model Context Protocol (MCP)** server over **Str
 ---
 
 ## 1. Create a Scoped Token in OuranaMail
-1. Open the OuranaMail Web UI (`http://localhost:4545` or `https://mail.aicqd.com`).
+1. Open the OuranaMail Web UI (`http://127.0.0.1:4545` locally, or `https://<your-domain>` on your own self-hosted deployment).
 2. Go to **AI / MCP Plugins** -> **Create Scoped AI Token**.
 3. **Important Security Rule:** Leave `mail.send` **unchecked** for autonomous AI assistants! Granting `mail.send` lets an AI token approve and dispatch emails without a human click, bypassing the Human-in-the-Loop approval gate. Recommended safe scopes:
    - `mail.read` (read inbox & search)
@@ -16,11 +16,13 @@ OuranaMail exposes a standard **Model Context Protocol (MCP)** server over **Str
 
 ## 2. Connect via Streamable HTTP (Antigravity / Cursor / Windsurf / Remote Agents)
 
+Works as-is in clients that accept a URL plus custom `Authorization` headers (e.g. Antigravity, Cursor, Windsurf).
+
 ```json
 {
   "mcpServers": {
     "ouranamail": {
-      "url": "http://localhost:4545/mcp",
+      "url": "http://127.0.0.1:4545/mcp",
       "headers": {
         "Authorization": "Bearer om_live_YOUR_TOKEN_HERE"
       }
@@ -29,12 +31,12 @@ OuranaMail exposes a standard **Model Context Protocol (MCP)** server over **Str
 }
 ```
 
-For a hosted deployment at `https://mail.aicqd.com`:
+For your own self-hosted deployment behind HTTPS (`https://<your-domain>/mcp`):
 ```json
 {
   "mcpServers": {
     "ouranamail": {
-      "url": "https://mail.aicqd.com/mcp",
+      "url": "https://<your-domain>/mcp",
       "headers": {
         "Authorization": "Bearer om_live_YOUR_TOKEN_HERE"
       }

@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AuthContext } from '../auth/middleware.js';
+import { getServerVersion } from '../config/env.js';
 import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
@@ -41,7 +42,7 @@ export function createOuranaMailMcpServer(deps: {
 
   const server = new McpServer({
     name: 'ouranamail',
-    version: '0.1.2',
+    version: getServerVersion(),
   });
 
   server.tool(
@@ -51,6 +52,12 @@ export function createOuranaMailMcpServer(deps: {
     async () => {
       assertScope(auth, 'mail.read');
       const accounts = db.listAccounts();
+      db.logAudit({
+        actor: auth.actor,
+        action: 'mcp.list_accounts',
+        target_type: 'account',
+        details: `Listed ${accounts.length} account(s)`,
+      });
       return textResult({ accounts });
     }
   );
@@ -83,6 +90,13 @@ export function createOuranaMailMcpServer(deps: {
           is_read: Boolean(m.is_read),
           received_at: m.received_at,
         }));
+      db.logAudit({
+        actor: auth.actor,
+        action: 'mcp.list_messages',
+        target_type: 'message',
+        target_id: args.account_id ?? null,
+        details: `folder=${args.folder}, unread_only=${args.unread_only}, count=${messages.length}`,
+      });
       return textResult({ count: messages.length, messages });
     }
   );
@@ -112,6 +126,13 @@ export function createOuranaMailMcpServer(deps: {
           snippet: m.snippet,
           received_at: m.received_at,
         }));
+      db.logAudit({
+        actor: auth.actor,
+        action: 'mcp.search_messages',
+        target_type: 'message',
+        target_id: args.account_id ?? null,
+        details: `query="${args.query}", count=${messages.length}`,
+      });
       return textResult({ count: messages.length, messages });
     }
   );
@@ -128,6 +149,13 @@ export function createOuranaMailMcpServer(deps: {
       if (!msg) {
         throw new Error(`Message '${args.message_id}' not found.`);
       }
+      db.logAudit({
+        actor: auth.actor,
+        action: 'mcp.read_message',
+        target_type: 'message',
+        target_id: msg.id,
+        details: `Read message "${msg.subject}"`,
+      });
       return textResult({
         id: msg.id,
         account_id: msg.account_id,
@@ -315,6 +343,13 @@ export function createOuranaMailMcpServer(deps: {
         account_id: args.account_id,
         status: args.status,
         limit: args.limit,
+      });
+      db.logAudit({
+        actor: auth.actor,
+        action: 'mcp.list_queue',
+        target_type: 'outbox',
+        target_id: args.account_id ?? null,
+        details: `status=${args.status ?? 'all'}, count=${items.length}`,
       });
       return textResult({ count: items.length, items });
     }

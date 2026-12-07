@@ -6,6 +6,17 @@ import dotenv from 'dotenv';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
+ * Reads the package version from apps/server/package.json so /api/health and McpServer
+ * always report the single source of truth without hardcoded version strings.
+ */
+export function getServerVersion(): string {
+  const pkgPath = path.resolve(__dirname, '../../package.json');
+  const raw = fs.readFileSync(pkgPath, 'utf8');
+  const parsed = JSON.parse(raw) as { version?: string };
+  return parsed.version || '0.0.0';
+}
+
+/**
  * Resolves the monorepo root relative to this module
  * (works identically from apps/server/src/config/env.ts and apps/server/dist/config/env.js).
  */

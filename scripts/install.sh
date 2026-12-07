@@ -18,7 +18,7 @@ echo ""
 echo "=== OuranaMail v${VERSION} Installer (macOS / Linux) ==="
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js 22.12+ (recommended: Node 24 LTS) is required."
+  echo "Node.js 22.13+ (recommended: Node 24 LTS) is required."
   echo "macOS: brew install node   |   Linux/All: https://nodejs.org/"
   exit 1
 fi

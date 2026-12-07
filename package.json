@@ -13,6 +13,13 @@
   },
   "scripts": {
     "launch": "node scripts/launch.mjs",
+    "launch:fg": "node scripts/launch.mjs --foreground",
+    "stop": "node scripts/launch.mjs stop",
+    "restart": "node scripts/launch.mjs restart",
+    "status": "node scripts/launch.mjs status",
+    "service:install": "node scripts/launch.mjs service install",
+    "service:uninstall": "node scripts/launch.mjs service uninstall",
+    "service:status": "node scripts/launch.mjs service status",
     "dev": "node scripts/dev.mjs",
     "dev:server": "npm --workspace @ouranamail/server run dev",
     "dev:web": "npm --workspace @ouranamail/web run dev",

@@ -37,24 +37,45 @@ const { app, scheduler } = createApp({
 
 scheduler.start();
 
-app.listen(port, host, () => {
+const isBackground = process.env.OURANAMAIL_BACKGROUND === '1';
+
+const server = app.listen(port, host, () => {
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
   console.log(`OuranaMail server running on http://${host}:${port}`);
   console.log(`  REST API : http://${host}:${port}/api/health`);
   console.log(`  MCP HTTP : http://${host}:${port}/mcp`);
   if (resolvedAdmin.source === 'generated') {
     console.log(`  Admin token auto-generated and saved to ${resolvedAdmin.filePath}`);
-    console.log(
-      `  Local sign-in link: http://${displayHost}:${port}/#token=${encodeURIComponent(
-        resolvedAdmin.token
-      )}`
-    );
+    if (!isBackground) {
+      console.log(
+        `  Local sign-in link: http://${displayHost}:${port}/#token=${encodeURIComponent(
+          resolvedAdmin.token
+        )}`
+      );
+    }
   } else if (resolvedAdmin.source === 'file') {
     console.log(`  Admin token loaded from ${resolvedAdmin.filePath}`);
-    console.log(
-      `  Local sign-in link: http://${displayHost}:${port}/#token=${encodeURIComponent(
-        resolvedAdmin.token
-      )}`
-    );
+    if (!isBackground) {
+      console.log(
+        `  Local sign-in link: http://${displayHost}:${port}/#token=${encodeURIComponent(
+          resolvedAdmin.token
+        )}`
+      );
+    }
   }
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[OuranaMail] Received ${signal}, shutting down cleanly...`);
+  scheduler.stop();
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

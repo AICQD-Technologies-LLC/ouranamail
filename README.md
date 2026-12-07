@@ -42,7 +42,18 @@ Unzip `ouranamail-v0.1.3.zip` anywhere, then:
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**
 
-The launcher automatically checks Node.js, creates `.env` on first run, installs dependencies, builds the app, starts the server on `http://127.0.0.1:4545`, and opens your browser.
+The launcher automatically checks Node.js, creates `.env` on first run, installs dependencies, builds the app, starts OuranaMail **in the background** on `http://127.0.0.1:4545`, and opens your browser. **You can safely close the terminal window** — email sync and scheduled sends keep running in the background (logs are saved to `data/ouranamail.log`).
+
+### Background Mode & Auto-Start on Login
+- **Check status:** `npm run status`
+- **Stop background server:** `npm run stop` *(or double-click `stop-windows.bat` on Windows)*
+- **Restart:** `npm run restart`
+- **Run in foreground (live console logs):** `npm run launch:fg` *(or `node scripts/launch.mjs --foreground`)*
+- **Auto-start silently when you log in** *(Windows Startup folder, macOS `launchd`, Linux `systemd --user` — no admin rights needed)*:
+  ```bash
+  npm run service:install     # enable silent background auto-start on login
+  npm run service:uninstall   # disable and remove auto-start
+  ```
 
 ### Option 3: Developer Clone from GitHub
 ```bash

@@ -1,0 +1,6 @@
+# Ensure shell scripts always use LF (prevents macOS/Linux \r errors) and Windows .bat uses CRLF
+*.sh text eol=lf
+*.command text eol=lf
+*.mjs text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf

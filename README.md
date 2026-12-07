@@ -17,20 +17,36 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 
 ---
 
-## Quick Start (Under 2 Minutes)
+## Quick Start (Windows, macOS & Linux)
 
 ### Prerequisites
-- **Node.js `>= 22.12`** (recommended: Node 24 LTS)
+- **Node.js `>= 22.12`** (recommended: [Node.js 24 LTS](https://nodejs.org/)) — or Docker
 
-### Local Development
+### Option 1: One-Line Installer (Fastest — Downloads & Verifies SHA-256)
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://mail.aicqd.com/install.ps1 | iex
+  ```
+- **macOS & Linux (Terminal):**
+  ```bash
+  curl -fsSL https://mail.aicqd.com/install.sh | bash
+  ```
+
+### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
+Unzip `ouranamail-v0.1.2.zip` anywhere, then:
+- **Windows:** Double-click **`start-windows.bat`**
+- **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
+- **Linux:** Run **`./start-linux.sh`**
+
+The launcher automatically checks Node.js, creates `.env` on first run, installs dependencies, builds the app, starts the server on `http://127.0.0.1:4545`, and opens your browser.
+
+### Option 3: Developer Clone from GitHub
 ```bash
 git clone https://github.com/AICQD-Technologies-LLC/ouranamail.git
 cd ouranamail
-cp .env.example .env
-npm install
-npm run dev
+npm run launch   # or: npm install && npm run dev
 ```
-- Web UI: `http://localhost:5175`
+- Web UI (dev): `http://localhost:5175` | Production / Launcher: `http://127.0.0.1:4545`
 - API + MCP Server: `http://127.0.0.1:4545` (`/api/*` and `/mcp`)
 
 By default, OuranaMail binds to **`OURANAMAIL_HOST=127.0.0.1`** (loopback-only). In development without `OURANAMAIL_ADMIN_TOKEN`, loopback clients can sign in automatically; setting `OURANAMAIL_ADMIN_TOKEN` enables the **Web UI Login Screen** (and a **Sign out** button in the sidebar).

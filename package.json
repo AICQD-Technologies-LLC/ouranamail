@@ -8,7 +8,11 @@
     "apps/server",
     "apps/web"
   ],
+  "bin": {
+    "ouranamail": "./scripts/launch.mjs"
+  },
   "scripts": {
+    "launch": "node scripts/launch.mjs",
     "dev": "node scripts/dev.mjs",
     "dev:server": "npm --workspace @ouranamail/server run dev",
     "dev:web": "npm --workspace @ouranamail/web run dev",

@@ -94,6 +94,7 @@ export interface HealthInfo {
 }
 
 export interface AutostartStatus {
+  available: boolean;
   installed: boolean;
   method: string;
   name: string;

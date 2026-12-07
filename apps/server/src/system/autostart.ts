@@ -1,8 +1,10 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getRepoRoot } from '../config/env.js';
 
 export interface AutostartStatus {
+  available: boolean;
   installed: boolean;
   method: string;
   name: string;
@@ -11,7 +13,7 @@ export interface AutostartStatus {
 }
 
 interface ServiceLibModule {
-  getOsServiceStatus: (repoRoot: string, platform?: string) => AutostartStatus;
+  getOsServiceStatus: (repoRoot: string, platform?: string) => Omit<AutostartStatus, 'available'>;
   installOsService: (
     repoRoot: string,
     platform?: string,
@@ -25,8 +27,29 @@ interface ServiceLibModule {
   ) => { ok: boolean; removed?: boolean };
 }
 
-async function loadServiceLib(repoRoot: string): Promise<ServiceLibModule> {
+function isRunningInDocker(): boolean {
+  if (process.env.OURANAMAIL_DOCKER === '1') return true;
+  try {
+    return fs.existsSync('/.dockerenv');
+  } catch {
+    return false;
+  }
+}
+
+function unavailableStatus(): AutostartStatus {
+  return {
+    available: false,
+    installed: false,
+    method: 'unavailable',
+    name: '',
+    platform: process.platform,
+  };
+}
+
+async function loadServiceLib(repoRoot: string): Promise<ServiceLibModule | null> {
+  if (isRunningInDocker()) return null;
   const libPath = path.join(repoRoot, 'scripts', 'service-lib.mjs');
+  if (!fs.existsSync(libPath)) return null;
   const modUrl = pathToFileURL(libPath).href;
   return (await import(modUrl)) as ServiceLibModule;
 }
@@ -35,7 +58,11 @@ export async function getAutostartStatusForRepo(
   repoRoot = getRepoRoot()
 ): Promise<AutostartStatus> {
   const lib = await loadServiceLib(repoRoot);
-  return lib.getOsServiceStatus(repoRoot, process.platform);
+  if (!lib) return unavailableStatus();
+  return {
+    available: true,
+    ...lib.getOsServiceStatus(repoRoot, process.platform),
+  };
 }
 
 export async function setAutostartEnabledForRepo(
@@ -43,6 +70,7 @@ export async function setAutostartEnabledForRepo(
   repoRoot = getRepoRoot()
 ): Promise<AutostartStatus> {
   const lib = await loadServiceLib(repoRoot);
+  if (!lib) return unavailableStatus();
   if (enabled) {
     // Do not kill/reload the already-running server mid-request; just install the login service artifact
     const res = lib.installOsService(repoRoot, process.platform, process.execPath, {
@@ -55,5 +83,8 @@ export async function setAutostartEnabledForRepo(
     // Remove the login service artifact without killing the currently serving process
     lib.uninstallOsService(repoRoot, process.platform, { stopNow: false });
   }
-  return lib.getOsServiceStatus(repoRoot, process.platform);
+  return {
+    available: true,
+    ...lib.getOsServiceStatus(repoRoot, process.platform),
+  };
 }

@@ -218,6 +218,14 @@ async function handleStop() {
     return;
   }
 
+  if (res.reason === 'supervisor_pid_mismatch' || res.reason === 'unverified_pid' || res.reason === 'nonce_mismatch' || res.reason === 'missing_nonce') {
+    console.warn(`[OuranaMail] ${res.message}`);
+    if (res.serverStopped) {
+      console.log('[OuranaMail] The orphaned OuranaMail HTTP server was shut down gracefully.');
+    }
+    return;
+  }
+
   // On macOS launchd, if still running under launchctl, ask launchd to stop it
   if (process.platform === 'darwin' && svc.installed) {
     const svcRes = stopOsService('darwin');
@@ -230,7 +238,7 @@ async function handleStop() {
   const health = await probeHealth(`${appUrl}/api/health`);
   if (health.ok) {
     console.log(
-      `[OuranaMail] Could not verify instance nonce for the server responding at ${appUrl} (reason: ${res.reason}). Stop it manually in its terminal if started outside the launcher.`
+      `[OuranaMail] ${res.message || `Could not verify instance nonce for the server responding at ${appUrl} (reason: ${res.reason}).`} Stop it manually in its terminal if started outside the launcher.`
     );
     return;
   }

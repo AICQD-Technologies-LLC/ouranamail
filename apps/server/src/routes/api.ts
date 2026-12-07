@@ -103,6 +103,7 @@ export interface SystemControls {
   instanceNonce: string;
   startedAt: string;
   supervised: boolean;
+  supervisorPid: number | null;
   repoRoot: string;
   onShutdown?: () => void;
   getAutostartStatus?: () => Promise<AutostartStatus> | AutostartStatus;
@@ -125,6 +126,12 @@ export function createApiRouter(deps: {
   const startedAt = deps.system?.startedAt || new Date().toISOString();
   const supervised =
     deps.system?.supervised ?? process.env.OURANAMAIL_SUPERVISED === '1';
+  const supervisorPid =
+    deps.system?.supervisorPid !== undefined
+      ? deps.system.supervisorPid
+      : supervised
+      ? process.ppid
+      : null;
   const repoRoot = deps.system?.repoRoot || getRepoRoot();
   const router = Router();
 
@@ -730,6 +737,7 @@ export function createApiRouter(deps: {
   router.get('/system/instance', requireAdmin, (_req, res) => {
     res.json({
       pid: process.pid,
+      supervisor_pid: supervisorPid,
       started_at: startedAt,
       nonce: instanceNonce,
       version: serverVersion,
@@ -776,6 +784,14 @@ export function createApiRouter(deps: {
       const autostart = deps.system?.setAutostartEnabled
         ? await deps.system.setAutostartEnabled(parsed.data.enabled)
         : await setAutostartEnabledForRepo(parsed.data.enabled, repoRoot);
+
+      if (!autostart.available) {
+        res.status(400).json({
+          error: 'Auto-start is not available in this environment.',
+          autostart,
+        });
+        return;
+      }
 
       db.logAudit({
         actor: req.ouranaAuth!.actor,

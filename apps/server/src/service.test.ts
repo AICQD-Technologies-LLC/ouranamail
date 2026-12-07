@@ -117,6 +117,7 @@ process.exit(next === 1 ? 1 : 0);
       system: {
         instanceNonce: 'nonce-abc',
         getAutostartStatus: () => ({
+          available: true,
           installed,
           method: 'windows-startup-folder',
           name: 'OuranaMail.vbs',
@@ -125,6 +126,7 @@ process.exit(next === 1 ? 1 : 0);
         setAutostartEnabled: (enabled: boolean) => {
           installed = enabled;
           return {
+            available: true,
             installed,
             method: 'windows-startup-folder',
             name: 'OuranaMail.vbs',
@@ -188,6 +190,39 @@ process.exit(next === 1 ? 1 : 0);
     expect(actions).toContain('system.autostart.disable');
   });
 
+  it('2c. returns { available: false } on GET /api/system/autostart when service-lib.mjs is missing (e.g. Docker)', async () => {
+    const emptyRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'ouranamail-docker-'));
+    try {
+      const { app } = createApp({
+        dbPath: ':memory:',
+        adminToken: 'admin-secret',
+        system: {
+          instanceNonce: 'nonce-docker',
+          repoRoot: emptyRepo,
+        },
+      });
+
+      await withServer(app, async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/system/autostart`, {
+          headers: { 'X-Admin-Token': 'admin-secret' },
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { autostart: { available: boolean; installed: boolean } };
+        expect(body.autostart.available).toBe(false);
+        expect(body.autostart.installed).toBe(false);
+
+        const postRes = await fetch(`${baseUrl}/api/system/autostart`, {
+          method: 'POST',
+          headers: { 'X-Admin-Token': 'admin-secret', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        });
+        expect(postRes.status).toBe(400);
+      });
+    } finally {
+      fs.rmSync(emptyRepo, { recursive: true, force: true });
+    }
+  });
+
   it('3a. exposes admin-only GET /api/system/instance and POST /api/system/shutdown', async () => {
     let shutdownCalled = false;
     const { app, db } = createApp({
@@ -219,9 +254,14 @@ process.exit(next === 1 ? 1 : 0);
         headers: { 'X-Admin-Token': 'admin-secret' },
       });
       expect(instRes.status).toBe(200);
-      const instBody = (await instRes.json()) as { nonce: string; supervised: boolean };
+      const instBody = (await instRes.json()) as {
+        nonce: string;
+        supervised: boolean;
+        supervisor_pid: number | null;
+      };
       expect(instBody.nonce).toBe('nonce-xyz-999');
       expect(instBody.supervised).toBe(true);
+      expect(instBody.supervisor_pid).toBe(process.ppid);
 
       const shutRes = await fetch(`${baseUrl}/api/system/shutdown`, {
         method: 'POST',
@@ -259,13 +299,153 @@ process.exit(next === 1 ? 1 : 0);
 
       const res = await lib.stopBackgroundProcess(tmpDir, {
         adminToken: 'dummy-token',
-        timeoutMs: 1000,
+        timeoutMs: 600,
       });
       expect(res.stopped).toBe(false);
-      expect(res.reason).toBe('instance_unreachable');
-      // CRITICAL: unrelated process MUST still be alive!
+      expect(res.reason).toBe('unverified_pid');
+      // CRITICAL: unrelated process MUST still be alive AND PID file must NOT be deleted while PID is alive!
       expect(lib.isProcessRunning(unrelated.pid)).toBe(true);
+      expect(lib.readPidFile(tmpDir)?.pid).toBe(unrelated.pid);
+    } finally {
+      if (unrelated.pid && lib.isProcessRunning(unrelated.pid)) {
+        try {
+          process.kill(unrelated.pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('3b2. stops a supervisor cleanly via data/.stop-request even when dist/index.js crash-loops (process.exit(3))', async () => {
+    const lib = await loadServiceLib();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ouranamail-crashloop-'));
+    const distDir = path.join(tmpDir, 'apps', 'server', 'dist');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, 'index.js'), 'process.exit(3);\n', 'utf8');
+
+    const supervisorPath = path.join(repoRoot, 'scripts', 'supervisor.mjs');
+    const supervisor = spawn(process.execPath, [supervisorPath], {
+      cwd: tmpDir,
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        OURANAMAIL_REPO_ROOT: tmpDir,
+        OURANAMAIL_SUPERVISOR_BACKOFF_MS: '100,100',
+        OURANAMAIL_INSTANCE_NONCE: 'crashloop-nonce-77',
+      },
+    });
+    supervisor.unref();
+
+    try {
+      expect(supervisor.pid).toBeGreaterThan(0);
+      // Wait for supervisor to write PID file and experience at least one crash restart
+      let pidRecord = null;
+      for (let i = 0; i < 40; i += 1) {
+        pidRecord = lib.readPidFile(tmpDir);
+        const logPath = path.join(tmpDir, 'data', 'ouranamail.log');
+        const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+        if (pidRecord?.pid === supervisor.pid && log.includes('code=3')) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(pidRecord?.pid).toBe(supervisor.pid);
+      expect(lib.isProcessRunning(supervisor.pid)).toBe(true);
+
+      const stopRes = await lib.stopBackgroundProcess(tmpDir, {
+        appUrl: 'http://127.0.0.1:1', // server is crash-looping / unreachable
+        adminToken: 'unused',
+        timeoutMs: 10_000,
+      });
+      expect(stopRes.stopped).toBe(true);
+      expect(stopRes.pid).toBe(supervisor.pid);
+      expect(lib.isProcessRunning(supervisor.pid)).toBe(false);
       expect(lib.readPidFile(tmpDir)).toBeNull();
+      expect(fs.existsSync(path.join(tmpDir, 'data', '.stop-request'))).toBe(false);
+    } finally {
+      if (supervisor.pid && lib.isProcessRunning(supervisor.pid)) {
+        try {
+          process.kill(supervisor.pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('3b3. when supervisor is killed while server stays running and PID file points at an unrelated process, stop refuses to signal unrelated PID', async () => {
+    const lib = await loadServiceLib();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ouranamail-sup-mismatch-'));
+    const nonce = 'orphan-test-nonce-88';
+    const token = 'orphan-admin-token';
+
+    // Simulate a killed supervisor process whose PID is now dead
+    const deadSupervisor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    deadSupervisor.unref();
+    const deadSupervisorPid = deadSupervisor.pid!;
+    process.kill(deadSupervisorPid, 'SIGKILL');
+    for (let i = 0; i < 30; i += 1) {
+      if (!lib.isProcessRunning(deadSupervisorPid)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(lib.isProcessRunning(deadSupervisorPid)).toBe(false);
+
+    // Spawn an unrelated live process that the stale PID file points to
+    const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    unrelated.unref();
+
+    let serverShutdownCalled = false;
+    const { app } = createApp({
+      dbPath: ':memory:',
+      adminToken: token,
+      system: {
+        instanceNonce: nonce,
+        supervised: true,
+        supervisorPid: deadSupervisorPid,
+        onShutdown: () => {
+          serverShutdownCalled = true;
+        },
+      },
+    });
+
+    try {
+      await withServer(app, async (baseUrl) => {
+        const port = Number(new URL(baseUrl).port);
+        // Point the PID file at the unrelated process (with the live server's real port & nonce)
+        lib.writePidFile(tmpDir, {
+          pid: unrelated.pid,
+          port,
+          host: '127.0.0.1',
+          startedAt: new Date().toISOString(),
+          nonce,
+        });
+
+        const res = await lib.stopBackgroundProcess(tmpDir, {
+          adminToken: token,
+          timeoutMs: 2000,
+        });
+        expect(res.stopped).toBe(false);
+        expect(res.reason).toBe('supervisor_pid_mismatch');
+        expect(res.supervisorPid).toBe(deadSupervisorPid);
+        expect(res.serverStopped).toBe(true);
+        expect(res.message).toContain('supervisor_pid');
+        await new Promise((r) => setTimeout(r, 20));
+        expect(serverShutdownCalled).toBe(true);
+        // CRITICAL: unrelated process MUST survive and PID file is not deleted while it is alive!
+        expect(lib.isProcessRunning(unrelated.pid)).toBe(true);
+        expect(lib.readPidFile(tmpDir)?.pid).toBe(unrelated.pid);
+      });
     } finally {
       if (unrelated.pid && lib.isProcessRunning(unrelated.pid)) {
         try {
@@ -296,7 +476,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.method === 'GET' && req.url === '/api/system/instance') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ pid: process.pid, nonce: ${JSON.stringify(nonce)} }));
+    res.end(JSON.stringify({ pid: process.pid, supervisor_pid: process.pid, nonce: ${JSON.stringify(nonce)} }));
     return;
   }
   if (req.method === 'POST' && req.url === '/api/system/shutdown') {

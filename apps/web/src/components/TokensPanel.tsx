@@ -45,12 +45,13 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
     api
       .getAutostart()
       .then((res) => {
-        if (active) setAutostart(res.autostart);
-      })
-      .catch((err) => {
         if (active) {
-          setAutostartError(err instanceof Error ? err.message : 'Failed to load auto-start status');
+          setAutostart(res.autostart.available ? res.autostart : null);
         }
+      })
+      .catch(() => {
+        // Hide auto-start toggle when endpoint fails or is unavailable (e.g. Docker)
+        if (active) setAutostart(null);
       });
     return () => {
       active = false;
@@ -126,14 +127,14 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
           </p>
         </div>
 
-        {/* Background & Auto-Start Settings */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Power className="h-4 w-4 text-emerald-400" />
-                Start Automatically at Login
-                {autostart && (
+        {/* Background & Auto-Start Settings (hidden when unavailable, e.g. Docker) */}
+        {autostart && autostart.available && (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Power className="h-4 w-4 text-emerald-400" />
+                  Start Automatically at Login
                   <span
                     className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                       autostart.installed
@@ -143,41 +144,41 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
                   >
                     {autostart.installed ? 'Enabled' : 'Disabled'}
                   </span>
-                )}
+                </div>
+                <p className="text-xs text-slate-400">
+                  Keeps OuranaMail running silently in the background with crash recovery so closing
+                  your browser or terminal won&apos;t interrupt email sync or scheduled sends.
+                  {autostart.method ? ` (${autostart.method})` : ''}
+                </p>
               </div>
-              <p className="text-xs text-slate-400">
-                Keeps OuranaMail running silently in the background with crash recovery so closing
-                your browser or terminal won&apos;t interrupt email sync or scheduled sends.
-                {autostart?.method ? ` (${autostart.method})` : ''}
-              </p>
+              <button
+                type="button"
+                disabled={autostartBusy}
+                onClick={handleToggleAutostart}
+                className={`shrink-0 rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                  autostart.installed
+                    ? 'border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                }`}
+              >
+                {autostartBusy
+                  ? 'Updating...'
+                  : autostart.installed
+                  ? 'Disable Auto-Start'
+                  : 'Enable Auto-Start'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={!autostart || autostartBusy}
-              onClick={handleToggleAutostart}
-              className={`shrink-0 rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
-                autostart?.installed
-                  ? 'border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-                  : 'bg-emerald-600 text-white hover:bg-emerald-500'
-              }`}
-            >
-              {autostartBusy
-                ? 'Updating...'
-                : autostart?.installed
-                ? 'Disable Auto-Start'
-                : 'Enable Auto-Start'}
-            </button>
+            {autostartError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {autostartError}
+              </div>
+            )}
+            <p className="text-[11px] text-slate-500">
+              Note: OuranaMail can&apos;t send while your computer is asleep or off; due emails go out
+              when it wakes. For 24/7 sending, run it on an always-on machine with Docker.
+            </p>
           </div>
-          {autostartError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-              {autostartError}
-            </div>
-          )}
-          <p className="text-[11px] text-slate-500">
-            Note: OuranaMail can&apos;t send while your computer is asleep or off; due emails go out
-            when it wakes. For 24/7 sending, run it on an always-on machine with Docker.
-          </p>
-        </div>
+        )}
 
         {/* Create Token Form */}
         <form

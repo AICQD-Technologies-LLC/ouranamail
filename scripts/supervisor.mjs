@@ -23,7 +23,9 @@ import {
   generateInstanceNonce,
   getLogFilePath,
   getNextRestartDelayMs,
+  readStopRequest,
   removePidFile,
+  removeStopRequest,
   rotateLogFile,
   writePidFile,
 } from './service-lib.mjs';
@@ -102,6 +104,21 @@ let currentChild = null;
 let restartTimer = null;
 let attempt = 0;
 
+function checkStopRequestFile() {
+  if (stopping) return true;
+  const requestedNonce = readStopRequest(repoRoot);
+  if (requestedNonce && requestedNonce === nonce) {
+    removeStopRequest(repoRoot);
+    handleStopSignal('stop-request');
+    return true;
+  }
+  return false;
+}
+
+const stopPollTimer = setInterval(() => {
+  checkStopRequestFile();
+}, 500);
+
 function updatePidRecord(childPid = null) {
   writePidFile(repoRoot, {
     pid: process.pid,
@@ -115,6 +132,7 @@ function updatePidRecord(childPid = null) {
 
 function cleanupAndExit(code = 0) {
   clearInterval(rotateTimer);
+  clearInterval(stopPollTimer);
   if (restartTimer) clearTimeout(restartTimer);
   removePidFile(repoRoot, nonce);
   if (logStream && !logStream.destroyed) {
@@ -126,7 +144,7 @@ function cleanupAndExit(code = 0) {
 }
 
 function spawnServer() {
-  if (stopping) return;
+  if (stopping || checkStopRequestFile()) return;
 
   maybeRotateLogStream();
   const childStartedAt = Date.now();
@@ -163,7 +181,7 @@ function spawnServer() {
     currentChild = null;
     const uptimeMs = Date.now() - childStartedAt;
 
-    if (stopping) {
+    if (stopping || checkStopRequestFile()) {
       writeLog(`Server stopped cleanly during supervisor shutdown (code=${code}, signal=${signal})`);
       cleanupAndExit(0);
       return;

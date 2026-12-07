@@ -46,6 +46,7 @@ const { app, scheduler } = createApp({
     instanceNonce,
     startedAt,
     supervised: process.env.OURANAMAIL_SUPERVISED === '1',
+    supervisorPid: process.env.OURANAMAIL_SUPERVISED === '1' ? process.ppid : null,
     repoRoot: getRepoRoot(),
     onShutdown: () => shutdownHandler('API /api/system/shutdown'),
   },

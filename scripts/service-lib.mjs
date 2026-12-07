@@ -24,6 +24,41 @@ export function getPidFilePath(repoRoot) {
   return path.join(repoRoot, 'data', '.ouranamail.pid');
 }
 
+export function getStopRequestPath(repoRoot) {
+  return path.join(repoRoot, 'data', '.stop-request');
+}
+
+export function writeStopRequest(repoRoot, nonce) {
+  const p = getStopRequestPath(repoRoot);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, `${nonce}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(p, 0o600);
+  } catch {
+    // Windows ignores POSIX chmod
+  }
+}
+
+export function readStopRequest(repoRoot) {
+  const p = getStopRequestPath(repoRoot);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const val = fs.readFileSync(p, 'utf8').trim();
+    return val || null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeStopRequest(repoRoot) {
+  const p = getStopRequestPath(repoRoot);
+  try {
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 export function getLogFilePath(repoRoot) {
   return path.join(repoRoot, 'data', 'ouranamail.log');
 }
@@ -330,56 +365,104 @@ async function waitForPidExit(pid, timeoutMs) {
 
 /**
  * Safely stop the OuranaMail background supervisor/server.
- * NEVER kills a process based only on a PID number:
- *   1. Confirms the OuranaMail server on the configured port reports the exact
- *      same `nonce` stored in data/.ouranamail.pid via admin GET /api/system/instance.
- *   2. Prefers graceful shutdown via admin POST /api/system/shutdown.
- *   3. Falls back to SIGTERM/SIGKILL ONLY when the nonce matched.
+ * NEVER kills a process based only on a PID number, and NEVER deletes the PID file
+ * unless the supervisor PID has actually exited:
+ *   1. Writes `data/.stop-request` containing `record.nonce` so a supervisor watching
+ *      a down or crash-looping server exits cleanly without needing HTTP.
+ *   2. Also checks admin `GET /api/system/instance`: if `nonce` matches, calls
+ *      graceful `POST /api/system/shutdown`.
+ *   3. Waits up to `timeoutMs` (default 10s) for `record.pid` to exit (skipped immediately
+ *      if `instance` positively proved `instance.supervisor_pid !== record.pid`).
+ *   4. Falls back to SIGTERM/SIGKILL ONLY when `instance.nonce === nonce` AND
+ *      `instance.supervisor_pid === record.pid`. Otherwise signals NOTHING and returns
+ *      a clear diagnostic message.
  */
 export async function stopBackgroundProcess(
   repoRoot,
-  { timeoutMs = 5000, adminToken = null, appUrl = null } = {}
+  { timeoutMs = 10_000, adminToken = null, appUrl = null } = {}
 ) {
   const record = readPidFile(repoRoot);
   if (!record) {
-    return { stopped: false, reason: 'no_pid_file' };
+    return { stopped: false, reason: 'no_pid_file', message: 'No PID file found.' };
   }
 
   const { pid, nonce } = record;
   if (!isProcessRunning(pid)) {
     removePidFile(repoRoot);
-    return { stopped: false, reason: 'stale_pid', pid };
+    removeStopRequest(repoRoot);
+    return {
+      stopped: false,
+      reason: 'stale_pid',
+      pid,
+      message: `PID ${pid} is no longer running; cleaned up stale PID file.`,
+    };
   }
 
-  // Without a stored nonce we refuse to blindly signal a PID
+  // Without a stored nonce we refuse to blindly signal a PID or delete the PID file
   if (!nonce || typeof nonce !== 'string') {
-    removePidFile(repoRoot);
-    return { stopped: false, reason: 'missing_nonce', pid };
+    return {
+      stopped: false,
+      reason: 'missing_nonce',
+      pid,
+      message: `PID file for PID ${pid} has no verification nonce; refusing to signal an unverified process.`,
+    };
   }
 
   const resolvedUrl = appUrl || resolveAppUrl(repoRoot, record);
   const resolvedToken = adminToken ?? readAdminTokenForBrowser(repoRoot);
 
-  // Verify the live server on the configured port reports the EXACT same nonce
+  // Step 1: Write supervisor-level stop-request file (works even if server is down/crash-looping)
+  writeStopRequest(repoRoot, nonce);
+
+  // Step 2: Also query live server instance and trigger graceful HTTP shutdown if nonce matches
   const instance = await fetchInstanceInfo(resolvedUrl, resolvedToken);
-  if (!instance || instance.nonce !== nonce) {
-    // Stale PID file (or PID recycled by an unrelated process): do NOT signal it!
-    removePidFile(repoRoot, nonce);
+  const nonceMatches = Boolean(instance && instance.nonce === nonce);
+  const supervisorVerified = Boolean(
+    nonceMatches &&
+      typeof instance.supervisor_pid === 'number' &&
+      instance.supervisor_pid === pid
+  );
+
+  let serverShutdownSent = false;
+  if (nonceMatches) {
+    const shut = await requestGracefulShutdown(resolvedUrl, resolvedToken);
+    serverShutdownSent = Boolean(shut?.ok);
+  }
+
+  // If the live server positively told us its supervisor_pid is NOT record.pid,
+  // record.pid is an unrelated process: do NOT wait 10s and NEVER signal it.
+  if (nonceMatches && !supervisorVerified) {
+    removeStopRequest(repoRoot);
     return {
       stopped: false,
-      reason: instance ? 'nonce_mismatch' : 'instance_unreachable',
+      serverStopped: serverShutdownSent,
+      reason: 'supervisor_pid_mismatch',
       pid,
+      supervisorPid: instance?.supervisor_pid ?? null,
+      message: `PID ${pid} in data/.ouranamail.pid does not match the running server's supervisor_pid (${instance?.supervisor_pid ?? 'none'}); refusing to signal an unverified process.`,
     };
   }
 
-  // Preferred path: graceful HTTP shutdown
-  await requestGracefulShutdown(resolvedUrl, resolvedToken);
+  // Step 3: Wait up to timeoutMs (default 10s) for supervisor PID to exit cleanly
   if (await waitForPidExit(pid, timeoutMs)) {
     removePidFile(repoRoot, nonce);
+    removeStopRequest(repoRoot);
     return { stopped: true, pid, graceful: true };
   }
 
-  // Fallback: signal ONLY because the nonce was positively verified above
+  // Clean up our stop-request file if the process did not respond to it
+  removeStopRequest(repoRoot);
+
+  // Step 4: Signal fallback ONLY when PID is positively verified as the server's supervisor_pid
+  if (!supervisorVerified) {
+    return {
+      stopped: false,
+      reason: instance ? 'nonce_mismatch' : 'unverified_pid',
+      pid,
+      message: `PID ${pid} did not stop via .stop-request and could not be verified as the OuranaMail supervisor; refusing to signal an unverified process.`,
+    };
+  }
+
   try {
     process.kill(pid, 'SIGTERM');
   } catch {
@@ -395,9 +478,18 @@ export async function stopBackgroundProcess(
   } catch {
     // Ignore
   }
-  await waitForPidExit(pid, 1000);
-  removePidFile(repoRoot, nonce);
-  return { stopped: !isProcessRunning(pid), pid, forced: true };
+  if (await waitForPidExit(pid, 1000)) {
+    removePidFile(repoRoot, nonce);
+    return { stopped: true, pid, forced: true };
+  }
+
+  // Never delete PID file if process is still running
+  return {
+    stopped: false,
+    reason: 'kill_failed',
+    pid,
+    message: `Supervisor PID ${pid} is still running after SIGKILL.`,
+  };
 }
 
 function escapeXml(str) {

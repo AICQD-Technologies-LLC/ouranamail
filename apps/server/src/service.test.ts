@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { spawn } from 'node:child_process';
+import { beforeAll, describe, it, expect } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net, { AddressInfo } from 'node:net';
@@ -40,6 +40,24 @@ async function loadServiceLib(): Promise<any> {
 }
 
 describe('v0.1.4 Background Supervisor, Safe Stop, Unicode VBS, Log Rotation & Auto-Start', () => {
+  beforeAll(() => {
+    const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
+    if (!fs.existsSync(serverDist)) {
+      const serverRoot = path.join(repoRoot, 'apps', 'server');
+      const isWin = process.platform === 'win32';
+      const res = isWin
+        ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', 'build'], {
+            cwd: serverRoot,
+            encoding: 'utf8',
+          })
+        : spawnSync('npm', ['run', 'build'], { cwd: serverRoot, encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(
+          `Failed to build @ouranamail/server before running supervisor tests: ${res.stderr || res.stdout}`
+        );
+      }
+    }
+  }, 30_000);
   it('1a. computes crash-recovery backoff (2s, 5s, 15s, 60s, 60s) and resets after 10 min uptime', async () => {
     const lib = await loadServiceLib();
     expect(lib.getNextRestartDelayMs(0, 1000)).toEqual({ delayMs: 2_000, nextAttempt: 1 });

@@ -6,11 +6,11 @@ Follow these steps when publishing a new release (e.g. `v0.1.3`):
    - Verify `version` matches across `package.json`, `apps/server/package.json`, `apps/web/package.json`, `scripts/install.sh`, and `scripts/install.ps1`.
    - Confirm `CHANGELOG.md` has an entry for the release.
 
-2. **Run full verification:**
+2. **Run full verification (build before test so integration tests see fresh `dist/`):**
    ```bash
    npm run typecheck
-   npm test
    npm run build
+   npm test
    ```
 
 3. **Tag and push the release commit on GitHub:**

@@ -1,0 +1,20 @@
+services:
+  ouranamail:
+    build: .
+    container_name: ouranamail
+    restart: unless-stopped
+    ports:
+      - "4545:4545"
+    environment:
+      - NODE_ENV=production
+      - PORT=4545
+      - OURANAMAIL_DB_PATH=/data/ouranamail.db
+      - OURANAMAIL_MASTER_KEY=${OURANAMAIL_MASTER_KEY:?Set OURANAMAIL_MASTER_KEY in .env}
+      - OURANAMAIL_ADMIN_TOKEN=${OURANAMAIL_ADMIN_TOKEN:-}
+      - OURANAMAIL_PUBLIC_URL=${OURANAMAIL_PUBLIC_URL:-http://localhost:4545}
+      - OURANAMAIL_SCHEDULER_INTERVAL_MS=15000
+    volumes:
+      - ouranamail_data:/data
+
+volumes:
+  ouranamail_data:

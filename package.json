@@ -1,0 +1,24 @@
+{
+  "name": "ouranamail",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open-source, self-hostable AI-native email client and universal MCP gateway with server-side Schedule Send and Human-in-the-Loop approval.",
+  "license": "MIT",
+  "workspaces": [
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --workspace @ouranamail/server run dev",
+    "dev:web": "npm --workspace @ouranamail/web run dev",
+    "build": "npm --workspace @ouranamail/server run build && npm --workspace @ouranamail/web run build",
+    "start": "npm --workspace @ouranamail/server run start",
+    "mcp:stdio": "npm --workspace @ouranamail/server run mcp:stdio",
+    "test": "npm --workspace @ouranamail/server run test",
+    "typecheck": "npm --workspace @ouranamail/server run typecheck && npm --workspace @ouranamail/web run typecheck"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

@@ -495,6 +495,13 @@ export function createApiRouter(deps: {
         return;
       }
 
+      if (!req.ouranaAuth!.isAdmin && !parsed.data.expected_updated_at) {
+        res.status(400).json({
+          error: 'expected_updated_at is required for non-admin callers',
+        });
+        return;
+      }
+
       // Optimistic concurrency check: reject if item was modified since reviewer loaded it
       if (
         parsed.data.expected_updated_at !== undefined &&

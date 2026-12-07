@@ -18,13 +18,6 @@ declare global {
   }
 }
 
-const REVERSE_PROXY_HEADERS = [
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-real-ip',
-  'forwarded',
-] as const;
-
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 export function timingSafeTokenEqual(provided: string, expected: string): boolean {
@@ -47,41 +40,20 @@ export function isLoopbackBindHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(normalized);
 }
 
-export function hasReverseProxyHeaders(
-  headers: Record<string, string | string[] | undefined>
-): boolean {
-  for (const name of REVERSE_PROXY_HEADERS) {
-    const val = headers[name];
-    if (Array.isArray(val) ? val.some((v) => v.trim() !== '') : typeof val === 'string' && val.trim() !== '') {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function isLoopbackHostHeader(hostHeader?: string | string[]): boolean {
-  const raw = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
-  if (!raw || typeof raw !== 'string') return false;
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed) return false;
-  let hostname: string;
-  if (trimmed.startsWith('[')) {
-    const end = trimmed.indexOf(']');
-    if (end === -1) return false;
-    hostname = trimmed.slice(0, end + 1);
-  } else {
-    const colonIdx = trimmed.indexOf(':');
-    hostname = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
-  }
-  return LOOPBACK_HOSTS.has(hostname);
-}
-
 export interface ResolveAuthOptions {
   adminToken?: string;
   remoteAddress?: string | null;
   nodeEnv?: string;
 }
 
+/**
+ * Authenticates requests strictly via:
+ * 1. Authorization: Bearer <adminToken> or Bearer <om_live_scoped_token>
+ * 2. X-Admin-Token: <adminToken>
+ *
+ * There is intentionally NO unauthenticated loopback fallback (prevents default
+ * reverse-proxy / nginx proxy_pass bypasses).
+ */
 export function resolveAuthFromHeaders(
   headers: Record<string, string | string[] | undefined>,
   db: OuranaMailDB,
@@ -97,7 +69,6 @@ export function resolveAuthFromHeaders(
     process.env.OURANAMAIL_ADMIN_TOKEN ??
     ''
   ).trim();
-  const nodeEnv = options?.nodeEnv ?? process.env.NODE_ENV ?? 'development';
 
   // 1. Check Bearer API/MCP token or admin Bearer token
   if (authHeader.startsWith('Bearer ')) {
@@ -121,27 +92,8 @@ export function resolveAuthFromHeaders(
     return null;
   }
 
-  // 2. Check explicit X-Admin-Token header when an admin token is configured
-  if (configuredAdmin) {
-    if (xAdmin && timingSafeTokenEqual(xAdmin, configuredAdmin)) {
-      return {
-        actor: 'web-ui',
-        scopes: [...ALL_SCOPES],
-        isAdmin: true,
-      };
-    }
-    return null;
-  }
-
-  // 3. When no admin token is configured, allow no-header admin fallback ONLY
-  //    for direct loopback clients in non-production with a loopback Host header
-  //    and zero reverse-proxy forwarding headers.
-  if (
-    nodeEnv !== 'production' &&
-    isLoopbackAddress(options?.remoteAddress) &&
-    !hasReverseProxyHeaders(headers) &&
-    isLoopbackHostHeader(headers.host)
-  ) {
+  // 2. Check explicit X-Admin-Token header
+  if (configuredAdmin && xAdmin && timingSafeTokenEqual(xAdmin, configuredAdmin)) {
     return {
       actor: 'web-ui',
       scopes: [...ALL_SCOPES],

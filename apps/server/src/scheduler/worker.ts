@@ -179,7 +179,7 @@ export class ScheduleSendWorker {
             retried += 1;
           } else {
             const finalMessage = isDeliveryStatusUnknownError(err)
-              ? DELIVERY_STATUS_UNKNOWN_MESSAGE
+              ? `${DELIVERY_STATUS_UNKNOWN_MESSAGE} (SMTP: ${rawMessage})`
               : rawMessage;
             this.db.updateOutboxItem(item.id, {
               status: 'failed',

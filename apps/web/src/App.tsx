@@ -133,6 +133,25 @@ function sanitizeEmailHtml(
   }
 }
 
+function consumeHashAdminToken(): boolean {
+  try {
+    const rawHash = window.location.hash;
+    if (!rawHash || rawHash.length < 2) return false;
+    const params = new URLSearchParams(rawHash.slice(1));
+    const tok = params.get('token')?.trim();
+    if (!tok) return false;
+    setStoredAdminToken(tok);
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [needsLogin, setNeedsLogin] = useState(false);
@@ -224,6 +243,7 @@ export function App() {
   };
 
   useEffect(() => {
+    consumeHashAdminToken();
     void refreshAll();
   }, [selectedAccountId]);
 

@@ -24,7 +24,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 ### Prerequisites
 - **Node.js `>= 22.13.0`** (recommended: [Node.js 24 LTS](https://nodejs.org/)) — or Docker
 
-### Option 1: One-Line Installer (Fastest — Downloads & Verifies SHA-256)
+### Option 1: One-Line Installer (Downloads & Checks SHA-256)
 - **Windows (PowerShell):**
   ```powershell
   irm https://mail.aicqd.com/install.ps1 | iex
@@ -34,8 +34,10 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
   curl -fsSL https://mail.aicqd.com/install.sh | bash
   ```
 
+The installer checks the zip against `checksums.txt` from the same server; for stronger assurance, compare the hash with the one published in the GitHub release notes.
+
 ### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
-Unzip `ouranamail-v0.1.2.zip` anywhere, then:
+Unzip `ouranamail-v0.1.3.zip` anywhere, then:
 - **Windows:** Double-click **`start-windows.bat`**
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**
@@ -51,7 +53,7 @@ npm run launch   # or: npm install && npm run dev
 - Web UI (dev): `http://localhost:5175` | Production / Launcher: `http://127.0.0.1:4545`
 - API + MCP Server: `http://127.0.0.1:4545` (`/api/*` and `/mcp`)
 
-By default, OuranaMail binds to **`OURANAMAIL_HOST=127.0.0.1`** (loopback-only). In development without `OURANAMAIL_ADMIN_TOKEN`, direct loopback clients (with no reverse-proxy forwarding headers) can sign in automatically; setting `OURANAMAIL_ADMIN_TOKEN` enables the **Web UI Login Screen** (and a **Sign out** button in the sidebar).
+By default, OuranaMail binds to **`OURANAMAIL_HOST=127.0.0.1`** (loopback-only). If `OURANAMAIL_ADMIN_TOKEN` is left blank in local development, the server automatically generates a random admin token on first start, stores it at `data/.admin-token` (`mode 0600`), prints a one-click local sign-in URL (`http://127.0.0.1:4545/#token=...`) in the terminal, and `npm run launch` opens it automatically (the Web UI saves the token to `localStorage` and strips `#token` from the address bar). Unauthenticated requests are always rejected—even from `127.0.0.1`.
 
 ### Self-Host with Docker
 ```bash
@@ -87,7 +89,7 @@ In `NODE_ENV=production` (or whenever `OURANAMAIL_HOST` is non-loopback), Ourana
 ---
 
 ## Security Architecture
-- **Loopback Binding & DNS-Rebinding / Origin Defense:** Binds to `127.0.0.1` by default (`OURANAMAIL_HOST`), validates the `Host` header, enforces a strict CORS/Origin allow-list (rejecting foreign origins on `/api` and `/mcp` with `403`), blocks reverse-proxy auth bypass headers, and compares admin tokens using `crypto.timingSafeEqual`.
+- **Loopback Binding, Mandatory Auth & DNS-Rebinding / Origin Defense:** Binds to `127.0.0.1` by default (`OURANAMAIL_HOST`), validates the `Host` header, enforces a strict CORS/Origin allow-list (rejecting foreign origins on `/api` and `/mcp` with `403`), requires token authentication on every request (auto-generating `data/.admin-token` locally with zero unauthenticated loopback fallback), and compares admin tokens using `crypto.timingSafeEqual`.
 - **Credentials at Rest:** IMAP/SMTP passwords are encrypted with **AES-256-GCM** using a random 96-bit IV per record. In development, an unconfigured key auto-generates a persistent random key at `data/.master-key` (`0600`); production strictly requires a 64-hex-char `OURANAMAIL_MASTER_KEY`.
 - **Hashed API Tokens & Guarded Approval Queue:** Bearer tokens (`om_live_...`) are stored as SHA-256 hashes and shown only once. Non-admin tokens cannot edit already-approved (`scheduled`) emails, every recipient (`To`, `CC`, `BCC`) is visible before approval, and optimistic concurrency (`expected_updated_at`) blocks approval races.
 - **Privacy-First HTML Mail Reader:** Incoming HTML emails are sanitized with DOMPurify inside a sandboxed `<iframe>`, blocking remote images, CSS `url(...)`, and tracking pixels by default—with an explicit per-message **"Load images"** toggle when you trust the sender.

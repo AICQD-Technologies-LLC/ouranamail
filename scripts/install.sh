@@ -3,7 +3,7 @@
 # Usage: curl -fsSL https://mail.aicqd.com/install.sh | bash
 set -euo pipefail
 
-VERSION="0.1.2"
+VERSION="0.1.3"
 ZIP_URL="https://mail.aicqd.com/download/ouranamail-v${VERSION}.zip"
 CHECKSUMS_URL="https://mail.aicqd.com/download/checksums.txt"
 INSTALL_DIR="${OURANAMAIL_INSTALL_DIR:-$HOME/ouranamail}"
@@ -46,10 +46,14 @@ if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
 fi
 echo "      Checksum verified ($ACTUAL)"
 
-echo "[3/4] Extracting to $INSTALL_DIR ..."
+echo "[3/4] Extracting to $INSTALL_DIR (preserving .env and data/)..."
 mkdir -p "$TMP_DIR/extracted" "$INSTALL_DIR"
 unzip -q "$TMP_DIR/ouranamail.zip" -d "$TMP_DIR/extracted"
 INNER_DIR="$(find "$TMP_DIR/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+
+# Remove stale build artifacts before copying new source (never touch .env or data/)
+rm -rf "$INSTALL_DIR/apps/server/dist" "$INSTALL_DIR/apps/web/dist" "$INSTALL_DIR/.ouranamail-build.json"
+
 cp -R "$INNER_DIR"/. "$INSTALL_DIR"/
 chmod +x "$INSTALL_DIR/Start-OuranaMail.command" "$INSTALL_DIR/start-linux.sh" "$INSTALL_DIR/scripts/launch.mjs"
 

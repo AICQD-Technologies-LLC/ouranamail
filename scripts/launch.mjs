@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  decideLaunchActions,
+  readAdminTokenForBrowser,
+  readHostFromEnvFile,
+  readPortFromEnvFile,
+  writeBuildStamp,
+} from './launch-lib.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -23,39 +30,21 @@ function checkNodeVersion() {
   }
 }
 
-function runSyncOrExit(command, commandArgs, label) {
+function runSync(command, commandArgs, label) {
   console.log(`[OuranaMail] ${label}...`);
-  const res = spawnSync(command, commandArgs, {
+  return spawnSync(command, commandArgs, {
     cwd: repoRoot,
     stdio: 'inherit',
     shell: isWin,
   });
+}
+
+function runSyncOrExit(command, commandArgs, label) {
+  const res = runSync(command, commandArgs, label);
   if (res.status !== 0) {
     console.error(`[OuranaMail] Failed during: ${label}`);
     process.exit(res.status ?? 1);
   }
-}
-
-function readPortFromEnvFile() {
-  if (process.env.PORT) return Number(process.env.PORT);
-  const envPath = path.join(repoRoot, '.env');
-  if (fs.existsSync(envPath)) {
-    const content = fs.readFileSync(envPath, 'utf8');
-    const match = /^PORT\s*=\s*(\d+)/m.exec(content);
-    if (match) return Number(match[1]);
-  }
-  return 4545;
-}
-
-function readHostFromEnvFile() {
-  if (process.env.OURANAMAIL_HOST) return process.env.OURANAMAIL_HOST.trim();
-  const envPath = path.join(repoRoot, '.env');
-  if (fs.existsSync(envPath)) {
-    const content = fs.readFileSync(envPath, 'utf8');
-    const match = /^OURANAMAIL_HOST\s*=\s*(.+)$/m.exec(content);
-    if (match) return match[1].trim();
-  }
-  return '127.0.0.1';
 }
 
 function probeHealth(url) {
@@ -101,21 +90,33 @@ async function main() {
     console.log('[OuranaMail] Created .env from .env.example');
   }
 
-  const nodeModulesPath = path.join(repoRoot, 'node_modules');
-  if (!fs.existsSync(nodeModulesPath)) {
-    runSyncOrExit(npmCmd, ['install'], 'Installing dependencies (first-time setup)');
+  const plan = decideLaunchActions(repoRoot);
+
+  if (plan.needsInstall) {
+    const ciRes = runSync(npmCmd, ['ci'], 'Syncing dependencies (npm ci)');
+    if (ciRes.status !== 0) {
+      console.warn('[OuranaMail] npm ci failed; falling back to npm install...');
+      runSyncOrExit(npmCmd, ['install'], 'Installing dependencies (npm install)');
+    }
   }
 
-  const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
-  const webDist = path.join(repoRoot, 'apps', 'web', 'dist', 'index.html');
-  if (!fs.existsSync(serverDist) || !fs.existsSync(webDist)) {
-    runSyncOrExit(npmCmd, ['run', 'build'], 'Building OuranaMail server & web UI');
+  if (plan.needsBuild) {
+    runSyncOrExit(
+      npmCmd,
+      ['run', 'build'],
+      `Building OuranaMail (${plan.reasons.join(', ')})`
+    );
   }
 
-  const port = readPortFromEnvFile();
-  const bindHost = readHostFromEnvFile();
+  if (plan.needsInstall || plan.needsBuild) {
+    writeBuildStamp(repoRoot, plan.stamp);
+  }
+
+  const port = readPortFromEnvFile(repoRoot);
+  const bindHost = readHostFromEnvFile(repoRoot);
   const browseHost = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost;
   const appUrl = `http://${browseHost}:${port}`;
+  const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
 
   console.log(`[OuranaMail] Starting server at ${appUrl} ...`);
   const child = spawn(process.execPath, [serverDist], {
@@ -136,9 +137,13 @@ async function main() {
 
   const ready = await waitForServer(appUrl);
   if (ready) {
+    const token = readAdminTokenForBrowser(repoRoot);
+    const launchUrl = token
+      ? `${appUrl}/#token=${encodeURIComponent(token)}`
+      : appUrl;
     console.log(`[OuranaMail] Ready at ${appUrl} (press Ctrl+C to stop)`);
     if (!noOpen) {
-      openBrowser(appUrl);
+      openBrowser(launchUrl);
     }
   }
 }

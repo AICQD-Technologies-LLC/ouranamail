@@ -366,7 +366,9 @@ describe('Audit 0.1.2 Fixes (Concurrency, Strict Timestamps, Past-Due, Retry Saf
       expect(tick.retried).toBe(0);
       expect(tick.failed).toBe(1);
       expect(finalRow.status).toBe('failed');
-      expect(finalRow.error_message).toBe(DELIVERY_STATUS_UNKNOWN_MESSAGE);
+      expect(finalRow.error_message).toBe(
+        `${DELIVERY_STATUS_UNKNOWN_MESSAGE} (SMTP: Connection timeout during DATA)`
+      );
     });
   });
 
@@ -546,7 +548,7 @@ describe('Audit 0.1.2 Fixes (Concurrency, Strict Timestamps, Past-Due, Retry Saf
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
       expect(health.version).toBe(serverPkg.version);
-      expect(health.version).toBe('0.1.2');
+      expect(health.version).toBe('0.1.3');
 
       const initRes = await fetch(`${baseUrl}/mcp`, {
         method: 'POST',

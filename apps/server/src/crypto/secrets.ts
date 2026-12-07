@@ -135,3 +135,45 @@ export function generateApiToken(): {
   const prefix = token.slice(0, 14);
   return { token, prefix, hash: hashApiToken(token) };
 }
+
+export function getOrCreateAdminToken(options?: {
+  env?: NodeJS.ProcessEnv;
+  tokenFilePath?: string;
+}): {
+  token: string;
+  source: 'env' | 'file' | 'generated';
+  filePath?: string;
+} {
+  const env = options?.env ?? process.env;
+  const fromEnv = (env.OURANAMAIL_ADMIN_TOKEN || '').trim();
+  if (fromEnv) {
+    return { token: fromEnv, source: 'env' };
+  }
+
+  if (env.NODE_ENV === 'production') {
+    throw new Error(
+      'OURANAMAIL_ADMIN_TOKEN must be set when NODE_ENV=production. Refusing to start with open authentication.'
+    );
+  }
+
+  const tokenFile =
+    options?.tokenFilePath ?? path.join(getRepoRoot(), 'data', '.admin-token');
+
+  if (fs.existsSync(tokenFile)) {
+    const existing = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (existing.length >= 16) {
+      return { token: existing, source: 'file', filePath: tokenFile };
+    }
+  }
+
+  fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
+  const generated = crypto.randomBytes(24).toString('base64url');
+  fs.writeFileSync(tokenFile, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tokenFile, 0o600);
+  } catch {
+    // chmod may be a no-op on Windows filesystems
+  }
+
+  return { token: generated, source: 'generated', filePath: tokenFile };
+}

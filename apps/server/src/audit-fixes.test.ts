@@ -100,14 +100,14 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
   // #1 Auth, Loopback Fallback, Foreign Origin, Host DNS-Rebinding, Timing-Safe
   // -------------------------------------------------------------------------
   describe('1. Auth hardening, CORS allow-list, and DNS-rebinding defense', () => {
-    it('allows no-header admin fallback ONLY for loopback in non-production', () => {
+    it('never grants unauthenticated admin access even on loopback in development', () => {
       expect(isLoopbackAddress('127.0.0.1')).toBe(true);
       expect(isLoopbackAddress('::1')).toBe(true);
       expect(isLoopbackAddress('::ffff:127.0.0.1')).toBe(true);
       expect(isLoopbackAddress('192.168.1.25')).toBe(false);
       expect(isLoopbackAddress('203.0.113.10')).toBe(false);
 
-      // Non-loopback with blank admin token must be rejected (null -> 401)
+      // Non-loopback with blank admin token must be rejected
       const remoteAuth = resolveAuthFromHeaders({}, instance.db, {
         adminToken: '',
         remoteAddress: '203.0.113.10',
@@ -116,20 +116,20 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
       expect(remoteAuth).toBeNull();
 
       // Production with blank admin token must be rejected even on loopback
-      const prodAuth = resolveAuthFromHeaders({}, instance.db, {
+      const prodAuth = resolveAuthFromHeaders({ host: '127.0.0.1:4545' }, instance.db, {
         adminToken: '',
         remoteAddress: '127.0.0.1',
         nodeEnv: 'production',
       });
       expect(prodAuth).toBeNull();
 
-      // Loopback in development with blank admin token + loopback Host is allowed
+      // Even direct loopback in development with Host 127.0.0.1 and no headers must be rejected
       const devLoopback = resolveAuthFromHeaders({ host: '127.0.0.1:4545' }, instance.db, {
         adminToken: '',
         remoteAddress: '127.0.0.1',
         nodeEnv: 'development',
       });
-      expect(devLoopback?.isAdmin).toBe(true);
+      expect(devLoopback).toBeNull();
     });
 
     it('rejects foreign Origin with 403, emits no CORS headers, and blocks token minting', async () => {
@@ -529,7 +529,11 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
           method: 'tools/call',
           params: {
             name: 'ouranamail_approve_email',
-            arguments: { outbox_id: draft.id, send_now: false },
+            arguments: {
+              outbox_id: draft.id,
+              send_now: false,
+              expected_updated_at: draft.updated_at,
+            },
           },
         }),
       });

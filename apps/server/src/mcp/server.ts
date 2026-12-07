@@ -381,6 +381,12 @@ export function createOuranaMailMcpServer(deps: {
       const existing = db.getOutboxItem(args.outbox_id);
       if (!existing) throw new Error(`Outbox item '${args.outbox_id}' not found.`);
 
+      if (!auth.isAdmin && !args.expected_updated_at) {
+        throw new Error(
+          '400 Bad Request: expected_updated_at is required for non-admin callers.'
+        );
+      }
+
       if (
         args.expected_updated_at !== undefined &&
         args.expected_updated_at !== existing.updated_at

@@ -2,7 +2,7 @@
 # Usage: irm https://mail.aicqd.com/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
-$Version = '0.1.2'
+$Version = '0.1.3'
 $ZipUrl = "https://mail.aicqd.com/download/ouranamail-v$Version.zip"
 $ChecksumsUrl = 'https://mail.aicqd.com/download/checksums.txt'
 $InstallDir = Join-Path $HOME 'ouranamail'
@@ -35,11 +35,17 @@ try {
   }
   Write-Host "      Checksum verified ($ActualHash)" -ForegroundColor Green
 
-  Write-Host "[3/4] Extracting to $InstallDir ..."
+  Write-Host "[3/4] Extracting to $InstallDir (preserving .env and data/)..."
   $ExtractTemp = Join-Path $TempDir 'extracted'
   Expand-Archive -Path $ZipPath -DestinationPath $ExtractTemp -Force
   $InnerDir = Get-ChildItem -Path $ExtractTemp -Directory | Select-Object -First 1
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+  # Remove stale build artifacts before copying new source (never touch .env or data/)
+  Remove-Item -Recurse -Force (Join-Path $InstallDir 'apps\server\dist') -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force (Join-Path $InstallDir 'apps\web\dist') -ErrorAction SilentlyContinue
+  Remove-Item -Force (Join-Path $InstallDir '.ouranamail-build.json') -ErrorAction SilentlyContinue
+
   Copy-Item -Path (Join-Path $InnerDir.FullName '*') -Destination $InstallDir -Recurse -Force
 
   Write-Host "[4/4] Starting OuranaMail..." -ForegroundColor Green

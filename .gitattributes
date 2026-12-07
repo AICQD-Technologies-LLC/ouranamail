@@ -4,3 +4,6 @@
 *.mjs text eol=lf
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+
+# Exclude marketing site source from `git archive` release zips
+site/ export-ignore

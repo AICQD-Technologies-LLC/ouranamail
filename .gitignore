@@ -25,3 +25,6 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Packaged release archives (attached to GitHub Releases & deployed directly)
+site/download/*.zip

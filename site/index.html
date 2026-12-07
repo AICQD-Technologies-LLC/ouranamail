@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0d1117" />
+    <meta
+      name="description"
+      content="OuranaMail: Your inbox, open to any AI. Open-source, self-hostable Outlook-style email client and universal MCP gateway with server-side Schedule Send and Human-in-the-Loop approval."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>OuranaMail — Open-Source AI-Native Email Client &amp; Universal MCP Gateway</title>
+
+    <!-- Analytics (G-PHC53TB2ZZ) is loaded ONLY after explicit visitor opt-in via the consent banner -->
+    <style>
+      :root {
+        --bg: #0d1117;
+        --surface: #131924;
+        --surface-2: #182030;
+        --border: rgba(148, 163, 184, 0.16);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #6366f1;
+        --accent-bright: #818cf8;
+        --emerald: #10b981;
+        --amber: #f59e0b;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html { scroll-behavior: smooth; }
+      body {
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background:
+          radial-gradient(900px 500px at 50% -10%, rgba(99, 102, 241, 0.18), transparent 65%),
+          radial-gradient(600px 400px at 90% 10%, rgba(16, 185, 129, 0.08), transparent 60%),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: inherit; text-decoration: none; }
+      .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+      /* Navbar */
+      header {
+        position: sticky; top: 0; z-index: 40;
+        backdrop-filter: blur(14px);
+        background: rgba(13, 17, 23, 0.78);
+        border-bottom: 1px solid var(--border);
+      }
+      .nav {
+        display: flex; align-items: center; justify-content: space-between;
+        height: 68px; gap: 16px;
+      }
+      .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; }
+      .brand img { width: 34px; height: 34px; }
+      .brand-sub { font-size: 0.75rem; font-weight: 500; color: var(--muted); margin-left: 6px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: rgba(255,255,255,0.03); }
+      .nav-links { display: flex; align-items: center; gap: 24px; font-size: 0.9rem; color: var(--muted); }
+      .nav-links a:hover { color: var(--text); }
+      .nav-cta {
+        padding: 9px 16px; border-radius: 10px; background: var(--accent); color: #fff !important;
+        font-weight: 600; font-size: 0.85rem; transition: background 0.15s;
+      }
+      .nav-cta:hover { background: #4f46e5; }
+
+      /* Hero */
+      .hero { padding: 84px 0 64px; text-align: center; }
+      .pill {
+        display: inline-flex; align-items: center; gap: 8px;
+        padding: 6px 14px; border-radius: 999px;
+        border: 1px solid rgba(99, 102, 241, 0.35);
+        background: rgba(99, 102, 241, 0.1);
+        color: #c7d2fe; font-size: 0.8rem; font-weight: 600;
+        margin-bottom: 24px;
+      }
+      .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+      h1 {
+        font-size: clamp(2.3rem, 5vw, 3.8rem);
+        font-weight: 800; line-height: 1.08; letter-spacing: -0.035em;
+        max-width: 820px; margin: 0 auto 20px;
+      }
+      h1 span {
+        background: linear-gradient(135deg, #a5b4fc 0%, #6366f1 50%, #34d399 100%);
+        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      }
+      .subtitle {
+        max-width: 680px; margin: 0 auto 36px;
+        font-size: 1.12rem; color: var(--muted);
+      }
+      .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-bottom: 18px; }
+      .btn {
+        display: inline-flex; align-items: center; gap: 9px;
+        padding: 13px 22px; border-radius: 12px; font-weight: 600; font-size: 0.95rem;
+        transition: transform 0.12s, background 0.15s, border-color 0.15s;
+      }
+      .btn:hover { transform: translateY(-1px); }
+      .btn-primary {
+        background: var(--accent); color: #fff;
+        box-shadow: 0 12px 30px rgba(99, 102, 241, 0.28);
+      }
+      .btn-primary:hover { background: #4f46e5; }
+      .btn-secondary {
+        background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      }
+      .btn-secondary:hover { border-color: rgba(129, 140, 248, 0.55); background: var(--surface-2); }
+      .hero-meta { font-size: 0.8rem; color: #64748b; }
+      .hero-meta a { color: var(--accent-bright); text-decoration: underline; }
+
+      /* Mockup Window */
+      .window {
+        margin: 48px auto 0; max-width: 960px; text-align: left;
+        border-radius: 18px; border: 1px solid var(--border);
+        background: #0b1018; overflow: hidden;
+        box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
+      }
+      .window-bar {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 12px 16px; background: #111827; border-bottom: 1px solid var(--border);
+        font-size: 0.78rem; color: var(--muted);
+      }
+      .dots { display: flex; gap: 7px; }
+      .dots i { display: block; width: 10px; height: 10px; border-radius: 50%; background: #334155; }
+      .dots i:first-child { background: #ef4444; }
+      .dots i:nth-child(2) { background: #f59e0b; }
+      .dots i:nth-child(3) { background: #10b981; }
+      .panes { display: grid; grid-template-columns: 200px 280px 1fr; min-height: 290px; }
+      .pane { padding: 16px; border-right: 1px solid var(--border); }
+      .pane:last-child { border-right: none; }
+      .nav-item {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 8px 10px; border-radius: 9px; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px;
+      }
+      .nav-item.active { background: rgba(99, 102, 241, 0.18); color: #fff; font-weight: 600; }
+      .badge-amber { background: rgba(245, 158, 11, 0.2); color: #fcd34d; padding: 1px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+      .badge-indigo { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; padding: 1px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+      .mail-card {
+        padding: 11px; border-radius: 10px; border: 1px solid rgba(99, 102, 241, 0.35);
+        background: rgba(99, 102, 241, 0.08); margin-bottom: 10px; font-size: 0.8rem;
+      }
+      .mail-card.muted-card { border-color: var(--border); background: transparent; opacity: 0.7; }
+      .mail-to { font-weight: 600; color: #fff; display: flex; justify-content: space-between; gap: 6px; }
+      .mail-sub { color: #cbd5e1; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .mail-meta { color: #64748b; font-size: 0.72rem; margin-top: 6px; display: flex; justify-content: space-between; }
+      .detail-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+      .detail-actions { display: flex; gap: 8px; }
+      .mini-btn { padding: 6px 11px; border-radius: 8px; font-size: 0.74rem; font-weight: 600; }
+      .mini-approve { background: var(--accent); color: #fff; }
+      .mini-send { background: var(--emerald); color: #052e16; }
+      .detail-body { font-size: 0.82rem; color: #cbd5e1; line-height: 1.65; }
+
+      /* Sections */
+      section { padding: 72px 0; }
+      .sec-label { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent-bright); margin-bottom: 10px; }
+      h2 { font-size: clamp(1.7rem, 3vw, 2.35rem); font-weight: 800; letter-spacing: -0.025em; margin-bottom: 14px; }
+      .sec-desc { color: var(--muted); max-width: 660px; margin-bottom: 38px; font-size: 1rem; }
+
+      .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+      .card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 16px; padding: 24px; transition: border-color 0.15s;
+      }
+      .card:hover { border-color: rgba(129, 140, 248, 0.4); }
+      .card-tag {
+        display: inline-block; font-size: 0.72rem; font-weight: 700;
+        padding: 3px 9px; border-radius: 999px; margin-bottom: 14px;
+        background: rgba(99, 102, 241, 0.14); color: #c7d2fe;
+      }
+      .card-tag.green { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; }
+      .card-tag.amber { background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+      .card h3 { font-size: 1.05rem; font-weight: 700; margin-bottom: 8px; }
+      .card p { font-size: 0.88rem; color: var(--muted); }
+
+      /* Code / Download boxes */
+      .code-box {
+        background: #090d14; border: 1px solid var(--border); border-radius: 14px;
+        padding: 18px 20px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.8rem; color: #c7d2fe; overflow-x: auto; line-height: 1.65;
+      }
+      .dl-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+      .dl-card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 18px; padding: 28px; display: flex; flex-direction: column; justify-content: space-between; gap: 18px;
+      }
+      .dl-card.featured { border-color: rgba(99, 102, 241, 0.5); background: linear-gradient(180deg, rgba(99,102,241,0.09), var(--surface)); }
+      .checksum {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.72rem; color: #94a3b8; word-break: break-all;
+        background: #090d14; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      }
+
+      /* Footer */
+      footer {
+        border-top: 1px solid var(--border); padding: 36px 0 48px;
+        color: var(--muted); font-size: 0.85rem;
+      }
+      .foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+      .foot-links { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; }
+      .foot-links a:hover, .foot-link-btn:hover { color: var(--text); }
+      .foot-link-btn {
+        background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer;
+        text-decoration: underline; text-underline-offset: 3px;
+      }
+      .privacy-note {
+        margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);
+        font-size: 0.78rem; color: #64748b; line-height: 1.65;
+      }
+      .privacy-note strong { color: var(--muted); }
+
+      /* Opt-in Consent Banner */
+      .consent-banner {
+        position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 60;
+        max-width: 780px; margin: 0 auto;
+        background: rgba(19, 25, 36, 0.96);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(129, 140, 248, 0.35);
+        border-radius: 14px; padding: 16px 20px;
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+        font-size: 0.84rem; color: #cbd5e1;
+      }
+      .consent-banner[hidden] { display: none; }
+      .consent-text { flex: 1 1 360px; line-height: 1.5; }
+      .consent-text a { color: var(--accent-bright); text-decoration: underline; }
+      .consent-actions { display: flex; gap: 10px; flex-shrink: 0; }
+      .consent-btn {
+        padding: 8px 14px; border-radius: 9px; font-size: 0.82rem; font-weight: 600; cursor: pointer;
+        border: 1px solid var(--border); transition: background 0.15s, border-color 0.15s;
+      }
+      .consent-decline { background: var(--surface-2); color: var(--text); }
+      .consent-decline:hover { border-color: rgba(148, 163, 184, 0.45); }
+      .consent-accept { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .consent-accept:hover { background: #4f46e5; }
+
+      @media (max-width: 860px) {
+        .grid-3, .dl-grid { grid-template-columns: 1fr; }
+        .panes { grid-template-columns: 1fr; }
+        .pane { border-right: none; border-bottom: 1px solid var(--border); }
+        .nav-links { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="container nav">
+        <a href="#" class="brand">
+          <img src="/favicon.svg" alt="OuranaMail logo" />
+          <span>OuranaMail</span>
+          <span class="brand-sub">v0.1.3 · MIT</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#mcp">MCP Plug-Ins</a>
+          <a href="#security">Security</a>
+          <a href="#download">Download</a>
+          <a href="https://github.com/AICQD-Technologies-LLC/ouranamail" target="_blank" rel="noopener">GitHub</a>
+          <a href="#download" class="nav-cta">Download Free</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="pill">
+            <span class="dot"></span>
+            Part of the Ourana Ecosystem · Open-Source &amp; Self-Hostable
+          </div>
+          <h1>Your inbox, <span>open to any AI.</span></h1>
+          <p class="subtitle">
+            OuranaMail is an open-source, Outlook-style email client and universal MCP gateway.
+            Connect any IMAP/SMTP mailbox, plug in Antigravity, Claude, Cursor, or any MCP-compatible
+            agent, schedule sends in the timezone you choose, and approve every AI-drafted email in
+            one click.
+          </p>
+          <div class="hero-actions">
+            <a href="/download/ouranamail-v0.1.3.zip" class="btn btn-primary" download>
+              ↓ Download OuranaMail v0.1.3 (.zip)
+            </a>
+            <a
+              href="https://github.com/AICQD-Technologies-LLC/ouranamail"
+              target="_blank"
+              rel="noopener"
+              class="btn btn-secondary"
+            >
+              ★ Open Source on GitHub
+            </a>
+          </div>
+          <p class="hero-meta">
+            Windows · macOS · Linux · MIT License · Node.js 22.13+ (or 24 LTS) or Docker · 147 KB ·
+            <a href="/download/checksums.txt">SHA-256 Checksum</a>
+          </p>
+
+          <!-- Product Preview -->
+          <div class="window" aria-label="OuranaMail Interface Preview">
+            <div class="window-bar">
+              <div class="dots"><i></i><i></i><i></i></div>
+              <span>OuranaMail — AI Approval Outbox · http://127.0.0.1:4545</span>
+              <span style="color:#34d399;">● MCP Gateway Ready</span>
+            </div>
+            <div class="panes">
+              <div class="pane">
+                <div class="nav-item"><span>Inbox</span><span class="badge-indigo">12</span></div>
+                <div class="nav-item active"><span>✦ AI Approval Queue</span><span class="badge-amber">3</span></div>
+                <div class="nav-item"><span>Scheduled</span><span class="badge-indigo">2</span></div>
+                <div class="nav-item"><span>Drafts</span><span>1</span></div>
+                <div class="nav-item"><span>Sent &amp; History</span><span>48</span></div>
+                <div class="nav-item"><span>AI / MCP Plugins</span><span>2</span></div>
+              </div>
+              <div class="pane">
+                <div class="mail-card">
+                  <div class="mail-to">
+                    <span>To: partner@university.edu</span>
+                    <span class="badge-amber">PENDING</span>
+                  </div>
+                  <div class="mail-sub">Follow-up: Collaboration Sync</div>
+                  <div class="mail-meta">
+                    <span>by mcp:antigravity</span>
+                    <span>Tomorrow 8:30 AM EST</span>
+                  </div>
+                </div>
+                <div class="mail-card muted-card">
+                  <div class="mail-to">
+                    <span>To: team@example.org</span>
+                    <span class="badge-indigo">SCHEDULED</span>
+                  </div>
+                  <div class="mail-sub">Q1 Roadmap &amp; Milestones</div>
+                  <div class="mail-meta">
+                    <span>by web-ui</span>
+                    <span>Mon 8:30 AM CST</span>
+                  </div>
+                </div>
+              </div>
+              <div class="pane">
+                <div class="detail-head">
+                  <div>
+                    <div style="font-size:0.75rem;color:#818cf8;font-family:monospace;">mcp:antigravity · America/New_York</div>
+                    <div style="font-size:0.9rem;font-weight:700;color:#fff;margin-top:2px;">Follow-up: Collaboration Sync</div>
+                  </div>
+                  <div class="detail-actions">
+                    <span class="mini-btn mini-approve">✓ Approve &amp; Schedule</span>
+                    <span class="mini-btn mini-send">Send Now</span>
+                  </div>
+                </div>
+                <div class="detail-body">
+                  Hi Team,<br /><br />
+                  Following up on our earlier thread — proposed delivery is queued for
+                  <strong>8:30 AM ET</strong>. Nothing leaves your SMTP server until you click
+                  <strong>Approve</strong>.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <div class="container">
+          <div class="sec-label">Why OuranaMail</div>
+          <h2>Built for founders, researchers, and AI-native workflows.</h2>
+          <p class="sec-desc">
+            Commercial AI email clients lock you into their own model and hide your credentials in
+            their cloud. OuranaMail puts you back in control—open-source, self-hosted, and compatible
+            with every AI assistant.
+          </p>
+          <div class="grid-3">
+            <div class="card">
+              <span class="card-tag">Universal MCP</span>
+              <h3>Plug In Any AI Tool</h3>
+              <p>
+                Exposes a standard Model Context Protocol server over Streamable HTTP
+                (<code>/mcp</code>) and <code>stdio</code>—connect Antigravity, Claude Desktop,
+                Cursor, Windsurf, or custom agents in seconds.
+              </p>
+            </div>
+            <div class="card">
+              <span class="card-tag amber">Human-in-the-Loop</span>
+              <h3>AI Approval Queue</h3>
+              <p>
+                Give AI agents <code>mail.read</code>, <code>mail.draft</code>, and
+                <code>mail.schedule</code> without <code>mail.send</code>. Agents prepare replies
+                and follow-ups; you approve every outbound email in one click.
+              </p>
+            </div>
+            <div class="card">
+              <span class="card-tag green">Server-Side Queue</span>
+              <h3>Timezone-Accurate Schedule Send</h3>
+              <p>
+                Schedule sends in the timezone you choose (ET, CT, MT, PT, UTC or your local zone)
+                with a local-time preview. Interrupted sends are flagged for review instead of
+                re-sent, and transient SMTP failures retry at 1m / 5m / 15m.
+              </p>
+            </div>
+            <div class="card">
+              <span class="card-tag">Any Provider</span>
+              <h3>Works With Any IMAP &amp; SMTP</h3>
+              <p>
+                Connect custom-domain mailboxes, Heartland Web Hosting, Fastmail, iCloud, Gmail (App
+                Passwords), or any host that allows IMAP/SMTP password sign-in — no vendor lock-in.
+                <br /><span style="font-size:0.78rem;color:#64748b;">Microsoft 365 / Exchange Online requires OAuth for IMAP and SMTP and is not supported yet.</span>
+              </p>
+            </div>
+            <div class="card">
+              <span class="card-tag green">Zero-Compile SQLite</span>
+              <h3>Quick Local Setup</h3>
+              <p>
+                Powered by Node.js's built-in <code>node:sqlite</code> (22.13+ / 24 LTS) — no native
+                C++ toolchains required on Windows, macOS, or Linux. Ships with a non-root
+                production Dockerfile.
+              </p>
+            </div>
+            <div class="card">
+              <span class="card-tag amber">Privacy First</span>
+              <h3>Remote Images Blocked by Default</h3>
+              <p>
+                Incoming HTML emails render inside a sandboxed iframe sanitized with DOMPurify,
+                blocking remote images and tracking pixels by default, with a per-message "Load
+                images" toggle.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="mcp">
+        <div class="container">
+          <div class="sec-label">Universal AI Plug-In Layer</div>
+          <h2>One MCP snippet. Every AI agent connected safely.</h2>
+          <p class="sec-desc">
+            Generate a scoped Bearer token inside OuranaMail's <strong>AI / MCP Plugins</strong>
+            panel and drop it into your favorite AI client:
+          </p>
+          <pre class="code-box">{
+  "mcpServers": {
+    "ouranamail": {
+      "url": "http://127.0.0.1:4545/mcp",
+      "headers": {
+        "Authorization": "Bearer om_live_YOUR_SCOPED_TOKEN"
+      }
+    }
+  }
+}</pre>
+          <p style="margin-top:14px;font-size:0.86rem;color:var(--muted);">
+            Works as-is in clients that accept a URL plus headers (e.g. Cursor). For Claude Desktop,
+            use the stdio config in <code>docs/MCP_SETUP.md</code>.
+          </p>
+        </div>
+      </section>
+
+      <section id="security">
+        <div class="container">
+          <div class="sec-label">v0.1.3 Security Defaults</div>
+          <h2>Secure-by-default for local and self-hosted deployments.</h2>
+          <p class="sec-desc">
+            Every credential and token stays on your infrastructure, protected by defense-in-depth
+            defaults:
+          </p>
+          <div class="grid-3">
+            <div class="card">
+              <h3>AES-256-GCM Encrypted Secrets</h3>
+              <p>
+                IMAP/SMTP passwords are encrypted at rest with a unique random 96-bit IV per record.
+                Production refuses to boot without a 64-hex-char <code>OURANAMAIL_MASTER_KEY</code>.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Loopback, Origin &amp; Host Guards</h3>
+              <p>
+                Binds to <code>127.0.0.1</code> by default, blocks foreign <code>Origin</code>
+                headers with <code>403</code>, validates <code>Host</code> against DNS rebinding,
+                and checks admin tokens with <code>crypto.timingSafeEqual</code>.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Guarded Approval Queue</h3>
+              <p>
+                AI tokens without <code>mail.send</code> can't send or approve email, can't edit an
+                email after you approve it, and can't re-send completed items. You see every
+                recipient (To, CC, BCC) before approving, and every AI tool call is recorded in the
+                audit log.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="download">
+        <div class="container">
+          <div class="sec-label">Windows · macOS · Linux</div>
+          <h2>Install or Launch OuranaMail v0.1.3 in One Step</h2>
+          <p class="sec-desc">
+            Run a single checksum-checked command in your terminal, or download the zip from
+            <strong>mail.aicqd.com</strong> and double-click the launcher for your OS.
+          </p>
+
+          <div class="grid-3" style="margin-bottom:24px;">
+            <div class="card">
+              <span class="card-tag">Windows</span>
+              <h3>PowerShell 1-Liner or Double-Click</h3>
+              <p style="margin-bottom:12px;">Downloads, verifies SHA-256, installs, and opens your browser:</p>
+              <pre class="code-box" style="margin-bottom:12px;">irm https://mail.aicqd.com/install.ps1 | iex</pre>
+              <p>Or unzip &amp; double-click <code>start-windows.bat</code>.</p>
+            </div>
+            <div class="card">
+              <span class="card-tag green">macOS</span>
+              <h3>Terminal 1-Liner or Finder</h3>
+              <p style="margin-bottom:12px;">Works on Apple Silicon &amp; Intel Macs (Node 22.13+ / 24 LTS):</p>
+              <pre class="code-box" style="margin-bottom:12px;">curl -fsSL https://mail.aicqd.com/install.sh | bash</pre>
+              <p>Or unzip &amp; double-click <code>Start-OuranaMail.command</code>.</p>
+            </div>
+            <div class="card">
+              <span class="card-tag amber">Linux</span>
+              <h3>Shell 1-Liner or Docker</h3>
+              <p style="margin-bottom:12px;">Works on Ubuntu, Debian, Fedora, Arch &amp; headless servers:</p>
+              <pre class="code-box" style="margin-bottom:12px;">curl -fsSL https://mail.aicqd.com/install.sh | bash</pre>
+              <p>Or unzip &amp; run <code>./start-linux.sh</code> (<code>--no-open</code> for servers).</p>
+            </div>
+          </div>
+
+          <div class="dl-grid">
+            <div class="dl-card featured">
+              <div>
+                <span class="card-tag">Direct Download · mail.aicqd.com</span>
+                <h3 style="font-size:1.25rem;margin-bottom:8px;">OuranaMail v0.1.3 Universal Release</h3>
+                <p style="font-size:0.9rem;color:var(--muted);margin-bottom:16px;">
+                  Includes 1-click launchers for Windows (<code>start-windows.bat</code>), macOS
+                  (<code>Start-OuranaMail.command</code>), and Linux (<code>start-linux.sh</code>),
+                  plus the TypeScript server, MCP gateway, 3-pane React UI, and Dockerfile.
+                </p>
+                <div class="checksum">
+                  SHA-256: 464ef0e5d27e352eabb35dd5dddfa44ce45967bc8d60c7fdb5ae2123b915acdd
+                </div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:12px;">
+                <a href="/download/ouranamail-v0.1.3.zip" class="btn btn-primary" download>
+                  ↓ Download ouranamail-v0.1.3.zip
+                </a>
+                <a href="/download/checksums.txt" class="btn btn-secondary">
+                  Verify SHA-256
+                </a>
+              </div>
+            </div>
+
+            <div class="dl-card">
+              <div>
+                <span class="card-tag green">GitHub &amp; Docker</span>
+                <h3 style="font-size:1.25rem;margin-bottom:8px;">Clone from GitHub (MIT)</h3>
+                <p style="font-size:0.9rem;color:var(--muted);margin-bottom:16px;">
+                  Inspect the code, open issues, contribute PRs, or launch directly with
+                  <code>npm run launch</code> or Docker Compose.
+                </p>
+                <pre class="code-box">git clone https://github.com/AICQD-Technologies-LLC/ouranamail.git
+cd ouranamail
+npm run launch</pre>
+                <p style="margin-top:12px;font-size:0.82rem;color:var(--muted);">
+                  Requires Node.js 22.13+ (or 24 LTS). For Docker, set
+                  <code>OURANAMAIL_MASTER_KEY</code> and <code>OURANAMAIL_ADMIN_TOKEN</code> in
+                  <code>.env</code> first.
+                </p>
+              </div>
+              <div>
+                <a
+                  href="https://github.com/AICQD-Technologies-LLC/ouranamail"
+                  target="_blank"
+                  rel="noopener"
+                  class="btn btn-secondary"
+                >
+                  Open AICQD-Technologies-LLC/ouranamail →
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container">
+        <div class="foot">
+          <div>
+            <strong>OuranaMail</strong> · Built by AICQD Technologies LLC · MIT Open Source License
+          </div>
+          <div class="foot-links">
+            <a href="https://ourana.aicqd.com" target="_blank" rel="noopener">Ourana AI</a>
+            <a href="https://github.com/AICQD-Technologies-LLC/ouranamail" target="_blank" rel="noopener">GitHub</a>
+            <a href="/download/ouranamail-v0.1.3.zip" download>Download v0.1.3</a>
+            <a href="/download/checksums.txt">Checksums</a>
+            <a href="#privacy">Privacy</a>
+            <button type="button" id="cookie-prefs-btn" class="foot-link-btn">Cookie Preferences</button>
+          </div>
+        </div>
+        <div id="privacy" class="privacy-note">
+          <strong>Privacy &amp; Analytics Notice:</strong> The OuranaMail app runs on your own computer or server,
+          sends no telemetry, and connects only to your mail provider and the AI tools you choose. This download
+          website (<code>mail.aicqd.com</code>) optionally uses Google Analytics (<code>G-PHC53TB2ZZ</code>) to
+          count aggregate page views, download clicks, and GitHub link clicks <strong>only if you explicitly opt
+          in</strong> via the consent banner. If you decline or ignore the banner, no Google Analytics script is
+          loaded and no analytics cookies are set. Your preference is stored locally in your browser
+          (<code>localStorage</code>) and can be changed or revoked at any time via
+          <strong>Cookie Preferences</strong>.
+        </div>
+      </div>
+    </footer>
+
+    <div id="consent-banner" class="consent-banner" role="dialog" aria-label="Analytics cookie consent" hidden>
+      <div class="consent-text">
+        <strong>Privacy notice:</strong> The OuranaMail app sends no telemetry. This website optionally uses
+        Google Analytics (<code>G-PHC53TB2ZZ</code>) to count page views and download clicks — only if you opt in.
+        <a href="#privacy">Learn more</a>.
+      </div>
+      <div class="consent-actions">
+        <button type="button" id="consent-decline" class="consent-btn consent-decline">Decline</button>
+        <button type="button" id="consent-accept" class="consent-btn consent-accept">Accept analytics</button>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        var GA_ID = 'G-PHC53TB2ZZ';
+        var STORAGE_KEY = 'ouranamail_analytics_consent';
+        var gaLoaded = false;
+
+        function getConsent() {
+          try {
+            return window.localStorage.getItem(STORAGE_KEY);
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function setConsent(value) {
+          try {
+            window.localStorage.setItem(STORAGE_KEY, value);
+          } catch (_) {
+            // Ignore storage restrictions
+          }
+        }
+
+        function clearGaCookies() {
+          var hostParts = window.location.hostname.split('.');
+          var domains = ['', window.location.hostname];
+          if (hostParts.length >= 2) {
+            domains.push('.' + hostParts.slice(-2).join('.'));
+            domains.push('.' + window.location.hostname);
+          }
+          document.cookie.split(';').forEach(function (pair) {
+            var name = pair.split('=')[0].trim();
+            if (name === '_ga' || name.indexOf('_ga_') === 0 || name === '_gid') {
+              domains.forEach(function (d) {
+                var dom = d ? '; domain=' + d : '';
+                document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/' + dom;
+              });
+            }
+          });
+        }
+
+        function loadAnalytics() {
+          if (gaLoaded) return;
+          gaLoaded = true;
+          window['ga-disable-' + GA_ID] = false;
+          window.dataLayer = window.dataLayer || [];
+          window.gtag = function () { window.dataLayer.push(arguments); };
+          window.gtag('js', new Date());
+          window.gtag('config', GA_ID, { anonymize_ip: true, send_page_view: true });
+          var script = document.createElement('script');
+          script.async = true;
+          script.src = 'https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(GA_ID);
+          document.head.appendChild(script);
+        }
+
+        var banner = document.getElementById('consent-banner');
+        var acceptBtn = document.getElementById('consent-accept');
+        var declineBtn = document.getElementById('consent-decline');
+        var prefsBtn = document.getElementById('cookie-prefs-btn');
+
+        var saved = getConsent();
+        if (saved === 'granted') {
+          loadAnalytics();
+        } else if (saved !== 'denied' && banner) {
+          banner.hidden = false;
+        }
+
+        if (acceptBtn) {
+          acceptBtn.addEventListener('click', function () {
+            setConsent('granted');
+            if (banner) banner.hidden = true;
+            loadAnalytics();
+          });
+        }
+
+        if (declineBtn) {
+          declineBtn.addEventListener('click', function () {
+            setConsent('denied');
+            window['ga-disable-' + GA_ID] = true;
+            clearGaCookies();
+            if (banner) banner.hidden = true;
+          });
+        }
+
+        if (prefsBtn) {
+          prefsBtn.addEventListener('click', function () {
+            if (banner) banner.hidden = false;
+          });
+        }
+
+        document.addEventListener('click', function (e) {
+          if (getConsent() !== 'granted') return;
+          var link = e.target && e.target.closest ? e.target.closest('a') : null;
+          if (!link || typeof window.gtag !== 'function') return;
+          var href = link.getAttribute('href') || '';
+          if (href.indexOf('/download/ouranamail-') !== -1) {
+            window.gtag('event', 'file_download', {
+              file_name: href.split('/').pop(),
+              link_url: href,
+              site_section: 'mail.aicqd.com'
+            });
+          } else if (href.indexOf('github.com/AICQD-Technologies-LLC/ouranamail') !== -1) {
+            window.gtag('event', 'outbound_github_click', {
+              link_url: href,
+              site_section: 'mail.aicqd.com'
+            });
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

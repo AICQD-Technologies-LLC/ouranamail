@@ -105,7 +105,14 @@ describe('Fresh-Install Safety: Zero-Dependency Launcher, .env Parser & Smoke Te
     expect(violations).toEqual([]);
   });
 
-  it(
+  const hasGitCheckout = fs.existsSync(path.join(repoRoot, '.git'));
+  if (!hasGitCheckout) {
+    console.info(
+      '[fresh-install.test] Skipping git archive fresh-install smoke test: .git directory not found (running outside a git checkout).'
+    );
+  }
+
+  it.skipIf(!hasGitCheckout)(
     '3. fresh-install smoke test: git archive HEAD with NO node_modules starts via launch.mjs and stops cleanly',
     async () => {
       const serviceLib = await loadServiceLib();

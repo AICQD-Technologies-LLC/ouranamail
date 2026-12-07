@@ -2,11 +2,19 @@ import { describe, it, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import { AddressInfo } from 'node:net';
+import net, { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+
+async function getFreePort(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address() as AddressInfo;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
 
 async function withServer<T>(
   app: http.RequestListener,
@@ -261,7 +269,7 @@ process.exit(next === 1 ? 1 : 0);
       };
       expect(instBody.nonce).toBe('nonce-xyz-999');
       expect(instBody.supervised).toBe(true);
-      expect(instBody.supervisor_pid).toBe(process.ppid);
+      expect(instBody.supervisor_pid).toBe(process.connected ? process.ppid : null);
 
       const shutRes = await fetch(`${baseUrl}/api/system/shutdown`, {
         method: 'POST',
@@ -538,6 +546,160 @@ server.listen(0, '127.0.0.1', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('3d. IPC orphan protection: SIGKILLing the supervisor causes the real server to exit within 5s', async () => {
+    const lib = await loadServiceLib();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ouranamail-ipc-orphan-'));
+    const port = await getFreePort();
+    const token = 'ipc-orphan-admin-tok';
+    const nonce = 'ipc-orphan-nonce-101';
+    const masterKey = 'a'.repeat(64);
+    const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
+    const supervisorPath = path.join(repoRoot, 'scripts', 'supervisor.mjs');
+
+    const supervisor = spawn(process.execPath, [supervisorPath], {
+      cwd: tmpDir,
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        OURANAMAIL_REPO_ROOT: tmpDir,
+        OURANAMAIL_SUPERVISOR_TARGET: serverDist,
+        OURANAMAIL_DB_PATH: path.join(tmpDir, 'data', 'ouranamail.db'),
+        OURANAMAIL_MASTER_KEY: masterKey,
+        OURANAMAIL_ADMIN_TOKEN: token,
+        OURANAMAIL_INSTANCE_NONCE: nonce,
+        OURANAMAIL_HOST: '127.0.0.1',
+        PORT: String(port),
+      },
+    });
+    supervisor.unref();
+
+    let serverPid = 0;
+    try {
+      let instance: { pid: number; supervisor_pid: number | null; nonce: string } | null = null;
+      for (let i = 0; i < 60; i += 1) {
+        instance = await lib.fetchInstanceInfo(`http://127.0.0.1:${port}`, token);
+        if (instance && instance.nonce === nonce) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(instance).not.toBeNull();
+      expect(instance!.supervisor_pid).toBe(supervisor.pid);
+      serverPid = instance!.pid;
+      expect(lib.isProcessRunning(serverPid)).toBe(true);
+
+      // SIGKILL the supervisor -> IPC disconnects -> real server must exit within 5s
+      process.kill(supervisor.pid!, 'SIGKILL');
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (!lib.isProcessRunning(supervisor.pid) && !lib.isProcessRunning(serverPid)) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(lib.isProcessRunning(supervisor.pid)).toBe(false);
+      expect(lib.isProcessRunning(serverPid)).toBe(false);
+    } finally {
+      for (const p of [supervisor.pid, serverPid]) {
+        if (p && lib.isProcessRunning(p)) {
+          try {
+            process.kill(p, 'SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 15_000);
+
+  it('3e. non-supervisor parent (no IPC channel) spawning the server reports supervisor_pid=null and stop does NOT signal it', async () => {
+    const lib = await loadServiceLib();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ouranamail-no-ipc-'));
+    const port = await getFreePort();
+    const token = 'no-ipc-admin-tok';
+    const nonce = 'no-ipc-nonce-202';
+    const masterKey = 'b'.repeat(64);
+    const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
+    const parentScript = path.join(tmpDir, 'non-supervisor-parent.mjs');
+
+    fs.writeFileSync(
+      parentScript,
+      `import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, [${JSON.stringify(serverDist)}], {
+  cwd: ${JSON.stringify(tmpDir)},
+  stdio: 'ignore', // NO IPC channel!
+  windowsHide: true,
+  env: {
+    ...process.env,
+    OURANAMAIL_SUPERVISED: '1',
+    OURANAMAIL_BACKGROUND: '1',
+    OURANAMAIL_DB_PATH: ${JSON.stringify(path.join(tmpDir, 'data', 'ouranamail.db'))},
+    OURANAMAIL_MASTER_KEY: ${JSON.stringify(masterKey)},
+    OURANAMAIL_ADMIN_TOKEN: ${JSON.stringify(token)},
+    OURANAMAIL_INSTANCE_NONCE: ${JSON.stringify(nonce)},
+    OURANAMAIL_HOST: '127.0.0.1',
+    PORT: ${JSON.stringify(String(port))},
+  },
+});
+setInterval(() => {}, 1000);
+process.on('exit', () => { try { child.kill('SIGKILL'); } catch {} });
+`,
+      'utf8'
+    );
+
+    const parent = spawn(process.execPath, [parentScript], {
+      cwd: tmpDir,
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    parent.unref();
+
+    let serverPid = 0;
+    try {
+      let instance: { pid: number; supervisor_pid: number | null; nonce: string } | null = null;
+      for (let i = 0; i < 60; i += 1) {
+        instance = await lib.fetchInstanceInfo(`http://127.0.0.1:${port}`, token);
+        if (instance && instance.nonce === nonce) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(instance).not.toBeNull();
+      serverPid = instance!.pid;
+      // Because there is NO IPC channel, process.connected is false -> supervisor_pid MUST be null
+      expect(instance!.supervisor_pid).toBeNull();
+
+      // Point PID file at the non-supervisor parent
+      lib.writePidFile(tmpDir, {
+        pid: parent.pid,
+        port,
+        host: '127.0.0.1',
+        startedAt: new Date().toISOString(),
+        nonce,
+      });
+
+      const res = await lib.stopBackgroundProcess(tmpDir, {
+        adminToken: token,
+        timeoutMs: 2000,
+      });
+      expect(res.stopped).toBe(false);
+      expect(res.reason).toBe('supervisor_pid_mismatch');
+      // CRITICAL: non-supervisor parent MUST NOT be signaled and MUST survive!
+      expect(lib.isProcessRunning(parent.pid)).toBe(true);
+    } finally {
+      for (const p of [serverPid, parent.pid]) {
+        if (p && lib.isProcessRunning(p)) {
+          try {
+            process.kill(p, 'SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 15_000);
 
   it('4. writes Windows .vbs as UTF-16LE with BOM (FF FE), round-trips Unicode paths, and resolves node.exe from PATH', async () => {
     const lib = await loadServiceLib();

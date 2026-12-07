@@ -103,7 +103,8 @@ export interface SystemControls {
   instanceNonce: string;
   startedAt: string;
   supervised: boolean;
-  supervisorPid: number | null;
+  supervisorPid?: number | null;
+  getSupervisorPid?: () => number | null;
   repoRoot: string;
   onShutdown?: () => void;
   getAutostartStatus?: () => Promise<AutostartStatus> | AutostartStatus;
@@ -126,12 +127,16 @@ export function createApiRouter(deps: {
   const startedAt = deps.system?.startedAt || new Date().toISOString();
   const supervised =
     deps.system?.supervised ?? process.env.OURANAMAIL_SUPERVISED === '1';
-  const supervisorPid =
-    deps.system?.supervisorPid !== undefined
-      ? deps.system.supervisorPid
-      : supervised
-      ? process.ppid
-      : null;
+  const resolveSupervisorPid = (): number | null => {
+    if (deps.system?.getSupervisorPid) {
+      return deps.system.getSupervisorPid();
+    }
+    if (deps.system?.supervisorPid !== undefined) {
+      return deps.system.supervisorPid;
+    }
+    if (!supervised) return null;
+    return process.connected ? process.ppid : null;
+  };
   const repoRoot = deps.system?.repoRoot || getRepoRoot();
   const router = Router();
 
@@ -737,7 +742,7 @@ export function createApiRouter(deps: {
   router.get('/system/instance', requireAdmin, (_req, res) => {
     res.json({
       pid: process.pid,
-      supervisor_pid: supervisorPid,
+      supervisor_pid: resolveSupervisorPid(),
       started_at: startedAt,
       nonce: instanceNonce,
       version: serverVersion,

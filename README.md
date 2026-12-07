@@ -41,7 +41,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 The installer checks the zip against `checksums.txt` from the same server; for stronger assurance, compare the hash with the one published in the GitHub release notes.
 
 ### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
-Unzip `ouranamail-v0.1.4.zip` anywhere, then:
+Unzip `ouranamail-v0.1.5.zip` anywhere, then:
 - **Windows:** Double-click **`start-windows.bat`**
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**

@@ -152,7 +152,7 @@ function spawnServer() {
   const child = spawn(process.execPath, [serverEntry], {
     cwd: repoRoot,
     windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     env: {
       ...process.env,
       OURANAMAIL_BACKGROUND: '1',

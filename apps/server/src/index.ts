@@ -38,6 +38,8 @@ let shutdownHandler: (signal: string) => void = () => {
   process.exit(0);
 };
 
+const supervised = process.env.OURANAMAIL_SUPERVISED === '1';
+
 const { app, scheduler } = createApp({
   dbPath: resolveDbPath(),
   adminToken: resolvedAdmin.token,
@@ -45,8 +47,8 @@ const { app, scheduler } = createApp({
   system: {
     instanceNonce,
     startedAt,
-    supervised: process.env.OURANAMAIL_SUPERVISED === '1',
-    supervisorPid: process.env.OURANAMAIL_SUPERVISED === '1' ? process.ppid : null,
+    supervised,
+    getSupervisorPid: () => (supervised && process.connected ? process.ppid : null),
     repoRoot: getRepoRoot(),
     onShutdown: () => shutdownHandler('API /api/system/shutdown'),
   },
@@ -97,3 +99,6 @@ shutdownHandler = gracefulShutdown;
 
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+if (supervised) {
+  process.on('disconnect', () => gracefulShutdown('supervisor-disconnected'));
+}

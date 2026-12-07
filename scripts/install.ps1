@@ -11,7 +11,7 @@ if ($env:OURANAMAIL_NO_AUTOSTART -eq '1') {
   $NoAutostart = $true
 }
 
-$Version = '0.1.4'
+$Version = '0.1.5'
 $ZipUrl = "https://mail.aicqd.com/download/ouranamail-v$Version.zip"
 $ChecksumsUrl = 'https://mail.aicqd.com/download/checksums.txt'
 $InstallDir = Join-Path $HOME 'ouranamail'

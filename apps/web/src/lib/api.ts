@@ -8,11 +8,48 @@ import {
   TokenScope,
 } from '../types';
 
+const ADMIN_TOKEN_KEY = 'ouranamail_admin_token';
+
+export class ApiError extends Error {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function getStoredAdminToken(): string | null {
+  try {
+    const val = window.localStorage.getItem(ADMIN_TOKEN_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAdminToken(token: string): void {
+  try {
+    window.localStorage.setItem(ADMIN_TOKEN_KEY, token.trim());
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearStoredAdminToken(): void {
+  try {
+    window.localStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function getHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  const adminToken = localStorage.getItem('ouranamail_admin_token');
+  const adminToken = getStoredAdminToken();
   if (adminToken) {
     headers['X-Admin-Token'] = adminToken;
   }
@@ -29,7 +66,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
   }
   return data as T;
 }
@@ -128,10 +165,14 @@ export const api = {
     request<{ ok: boolean }>(`/api/outbox/${id}`, { method: 'DELETE' }),
 
   tickScheduler: () =>
-    request<{ ok: boolean; processed: number; sent: number; failed: number }>(
-      '/api/scheduler/tick',
-      { method: 'POST' }
-    ),
+    request<{
+      ok: boolean;
+      recovered: number;
+      processed: number;
+      sent: number;
+      retried: number;
+      failed: number;
+    }>('/api/scheduler/tick', { method: 'POST' }),
 
   listTokens: () => request<{ tokens: PublicApiToken[] }>('/api/tokens'),
   createToken: (name: string, scopes: TokenScope[]) =>

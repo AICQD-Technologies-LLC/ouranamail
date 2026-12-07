@@ -85,6 +85,8 @@ export interface OutboxRecord {
   sent_at: string | null;
   smtp_message_id: string | null;
   error_message: string | null;
+  attempt_count: number;
+  next_attempt_at: string | null;
   created_at: string;
   updated_at: string;
 }

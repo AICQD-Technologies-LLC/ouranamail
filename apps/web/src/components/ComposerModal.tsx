@@ -1,6 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { X, Send, Clock, Save } from 'lucide-react';
 import { api } from '../lib/api';
+import {
+  COMMON_TIMEZONES,
+  formatLocalTimePreview,
+  nextMorningInZone,
+  zonedWallTimeToUtcIso,
+} from '../lib/timezone';
 import { PublicAccount } from '../types';
 
 interface Props {
@@ -13,20 +19,6 @@ interface Props {
   onDone: () => void;
 }
 
-function toLocalDateTimeInput(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours()
-  )}:${pad(date.getMinutes())}`;
-}
-
-function nextMorningLocal(hour: number, minute = 30): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 1);
-  d.setHours(hour, minute, 0, 0);
-  return toLocalDateTimeInput(d);
-}
-
 export function ComposerModal({
   accounts,
   defaultAccountId,
@@ -36,18 +28,48 @@ export function ComposerModal({
   onClose,
   onDone,
 }: Props) {
+  const defaultTz = useMemo(() => {
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return browserTz || 'America/Chicago';
+  }, []);
+
   const [accountId, setAccountId] = useState(defaultAccountId || accounts[0]?.id || '');
   const [toAddr, setToAddr] = useState(initialTo);
   const [ccAddr, setCcAddr] = useState('');
   const [subject, setSubject] = useState(initialSubject);
   const [bodyText, setBodyText] = useState(initialBody);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
-  const [scheduleLocal, setScheduleLocal] = useState(() => nextMorningLocal(8, 30));
-  const [timezone, setTimezone] = useState(
-    Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago'
+  const [timezone, setTimezone] = useState(defaultTz);
+  const [scheduleLocal, setScheduleLocal] = useState(() =>
+    nextMorningInZone(defaultTz, 8, 30)
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const timezoneOptions = useMemo(() => {
+    const exists = COMMON_TIMEZONES.some((z) => z.id === timezone);
+    return exists
+      ? COMMON_TIMEZONES
+      : [{ id: timezone, label: `${timezone} (Local)` }, ...COMMON_TIMEZONES];
+  }, [timezone]);
+
+  const scheduledUtcPreview = useMemo(() => {
+    if (!scheduleEnabled || !scheduleLocal) return null;
+    try {
+      const utcIso = zonedWallTimeToUtcIso(scheduleLocal, timezone);
+      return {
+        utcIso,
+        localPreview: formatLocalTimePreview(utcIso),
+      };
+    } catch {
+      return null;
+    }
+  }, [scheduleEnabled, scheduleLocal, timezone]);
+
+  const applyZonePreset = (tz: string) => {
+    setTimezone(tz);
+    setScheduleLocal(nextMorningInZone(tz, 8, 30));
+  };
 
   const submit = async (mode: 'draft' | 'schedule' | 'send_now') => {
     if (!accountId) {
@@ -57,8 +79,10 @@ export function ComposerModal({
     setError(null);
     setSubmitting(true);
     try {
-      const scheduledIso =
-        mode === 'schedule' ? new Date(scheduleLocal).toISOString() : null;
+      let scheduledIso: string | null = null;
+      if (mode === 'schedule') {
+        scheduledIso = zonedWallTimeToUtcIso(scheduleLocal, timezone);
+      }
       await api.createOutbox({
         account_id: accountId,
         to_addr: toAddr,
@@ -157,7 +181,7 @@ export function ComposerModal({
                   onChange={(e) => setScheduleEnabled(e.target.checked)}
                 />
                 <Clock className="h-3.5 w-3.5 text-indigo-400" />
-                Server-Side Schedule Send (dispatches even if browser is closed)
+                Server-Side Schedule Send (converted accurately in selected IANA timezone)
               </label>
             </div>
             {scheduleEnabled && (
@@ -165,24 +189,24 @@ export function ComposerModal({
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setScheduleLocal(nextMorningLocal(7, 30))}
+                    onClick={() => applyZonePreset('America/New_York')}
                     className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500"
                   >
-                    Tomorrow 7:30 AM (8:30 ET)
+                    Tomorrow 8:30 AM ET
                   </button>
                   <button
                     type="button"
-                    onClick={() => setScheduleLocal(nextMorningLocal(8, 30))}
+                    onClick={() => applyZonePreset('America/Chicago')}
                     className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500"
                   >
-                    Tomorrow 8:30 AM (CT)
+                    Tomorrow 8:30 AM CT
                   </button>
                   <button
                     type="button"
-                    onClick={() => setScheduleLocal(nextMorningLocal(10, 30))}
+                    onClick={() => applyZonePreset('America/Los_Angeles')}
                     className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500"
                   >
-                    Tomorrow 10:30 AM (8:30 PT)
+                    Tomorrow 8:30 AM PT
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
@@ -197,13 +221,19 @@ export function ComposerModal({
                     onChange={(e) => setTimezone(e.target.value)}
                     className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white outline-none focus:border-indigo-500"
                   >
-                    <option value="America/New_York">America/New_York (ET)</option>
-                    <option value="America/Chicago">America/Chicago (CT)</option>
-                    <option value="America/Denver">America/Denver (MT)</option>
-                    <option value="America/Los_Angeles">America/Los_Angeles (PT)</option>
-                    <option value="UTC">UTC</option>
+                    {timezoneOptions.map((tz) => (
+                      <option key={tz.id} value={tz.id}>
+                        {tz.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
+                {scheduledUtcPreview && (
+                  <p className="text-xs text-indigo-300">
+                    Will send at <span className="font-semibold">{scheduledUtcPreview.localPreview}</span>{' '}
+                    your local time
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -228,7 +258,7 @@ export function ComposerModal({
               {scheduleEnabled ? (
                 <button
                   type="button"
-                  disabled={submitting}
+                  disabled={submitting || !scheduledUtcPreview}
                   onClick={() => submit('schedule')}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                 >

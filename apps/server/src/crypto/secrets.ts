@@ -1,27 +1,89 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getRepoRoot } from '../config/env.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
 const AUTH_TAG_LENGTH = 16;
 
+export const ENV_EXAMPLE_PLACEHOLDER_KEY =
+  'dev-only-change-me-in-production-use-32-byte-hex';
+
+let cachedDevKey: string | null = null;
+let warnedDevKey = false;
+
+export function isValidHex64(value: string): boolean {
+  return /^[0-9a-fA-F]{64}$/.test(value);
+}
+
 function deriveKey(rawMasterKey: string): Buffer {
-  if (/^[0-9a-fA-F]{64}$/.test(rawMasterKey)) {
+  if (isValidHex64(rawMasterKey)) {
     return Buffer.from(rawMasterKey, 'hex');
   }
   return crypto.createHash('sha256').update(rawMasterKey, 'utf8').digest();
 }
 
-export function getMasterKey(): string {
-  const key = process.env.OURANAMAIL_MASTER_KEY;
-  if (!key || key.trim().length < 16) {
-    if (process.env.NODE_ENV === 'production') {
+export function resetDevMasterKeyCacheForTests(): void {
+  cachedDevKey = null;
+  warnedDevKey = false;
+}
+
+export function getMasterKey(options?: {
+  env?: NodeJS.ProcessEnv;
+  keyFilePath?: string;
+}): string {
+  const env = options?.env ?? process.env;
+  const isProd = env.NODE_ENV === 'production';
+  const raw = env.OURANAMAIL_MASTER_KEY?.trim() ?? '';
+
+  if (isProd) {
+    if (!raw || raw === ENV_EXAMPLE_PLACEHOLDER_KEY || !isValidHex64(raw)) {
       throw new Error(
-        'OURANAMAIL_MASTER_KEY must be set to a strong 32-byte hex key in production.'
+        'OURANAMAIL_MASTER_KEY must be set to a 64-character hex string (32 random bytes) in production and must not equal the .env.example placeholder. Generate one with: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"'
       );
     }
-    return 'dev-only-ouranamail-fallback-key-change-in-production';
+    return raw;
   }
-  return key.trim();
+
+  if (raw && raw !== ENV_EXAMPLE_PLACEHOLDER_KEY && raw.length >= 16) {
+    return raw;
+  }
+
+  // Development mode: persist a random 32-byte hex key to <repo>/data/.master-key (mode 0600)
+  const keyFile =
+    options?.keyFilePath ?? path.join(getRepoRoot(), 'data', '.master-key');
+
+  if (!options?.keyFilePath && cachedDevKey) {
+    return cachedDevKey;
+  }
+
+  if (fs.existsSync(keyFile)) {
+    const existing = fs.readFileSync(keyFile, 'utf8').trim();
+    if (isValidHex64(existing)) {
+      if (!options?.keyFilePath) cachedDevKey = existing;
+      return existing;
+    }
+  }
+
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+  const generated = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(keyFile, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(keyFile, 0o600);
+  } catch {
+    // chmod may be a no-op on Windows filesystems
+  }
+
+  if (!warnedDevKey || options?.keyFilePath) {
+    warnedDevKey = true;
+    console.warn(
+      `[OuranaMail] OURANAMAIL_MASTER_KEY not configured for development. Auto-generated persistent key at ${keyFile}. Set a 64-hex-char OURANAMAIL_MASTER_KEY in .env before deploying to production.`
+    );
+  }
+
+  if (!options?.keyFilePath) cachedDevKey = generated;
+  return generated;
 }
 
 export function encryptSecret(plaintext: string, rawKey = getMasterKey()): string {

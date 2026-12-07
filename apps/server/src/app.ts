@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
-import cors from 'cors';
+import express, { Request, Response, NextFunction } from 'express';
 import helmet from 'helmet';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { resolveAuthFromHeaders } from './auth/middleware.js';
+import { resolveDbPath } from './config/env.js';
 import { OuranaMailDB } from './db/database.js';
 import { ImapSmtpMailEngine, MailEngine } from './mail/engine.js';
 import { createOuranaMailMcpServer } from './mcp/server.js';
@@ -18,14 +18,41 @@ export interface AppInstance {
   scheduler: ScheduleSendWorker;
 }
 
+function extractHostName(hostHeader: string | undefined): string | null {
+  if (!hostHeader) return null;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end === -1) return null;
+    return trimmed.slice(0, end + 1);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
+}
+
+function parsePublicUrl(rawUrl: string): { origin: string; hostname: string } | null {
+  try {
+    const u = new URL(rawUrl);
+    return {
+      origin: u.origin.toLowerCase(),
+      hostname: u.hostname.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function createApp(options?: {
   dbPath?: string;
   mailEngine?: MailEngine;
   adminToken?: string;
+  nodeEnv?: string;
+  publicUrl?: string;
   schedulerIntervalMs?: number;
   webDistPath?: string;
 }): AppInstance {
-  const dbPath = options?.dbPath ?? process.env.OURANAMAIL_DB_PATH ?? './data/ouranamail.db';
+  const dbPath = resolveDbPath(options?.dbPath);
   const db = new OuranaMailDB(dbPath);
   const mailEngine = options?.mailEngine ?? new ImapSmtpMailEngine(db);
   const scheduler = new ScheduleSendWorker(
@@ -35,13 +62,81 @@ export function createApp(options?: {
       Number(process.env.OURANAMAIL_SCHEDULER_INTERVAL_MS || 15_000)
   );
 
+  const publicUrlStr =
+    options?.publicUrl ?? process.env.OURANAMAIL_PUBLIC_URL ?? 'http://localhost:4545';
+  const parsedPublic = parsePublicUrl(publicUrlStr);
+
+  const allowedHosts = new Set<string>(['localhost', '127.0.0.1', '[::1]', '::1']);
+  if (parsedPublic?.hostname) {
+    allowedHosts.add(parsedPublic.hostname);
+  }
+
+  const staticAllowedOrigins = new Set<string>([
+    'http://localhost:5175',
+    'http://127.0.0.1:5175',
+  ]);
+  if (parsedPublic?.origin) {
+    staticAllowedOrigins.add(parsedPublic.origin);
+  }
+
   const app = express();
   app.use(
     helmet({
       contentSecurityPolicy: false,
     })
   );
-  app.use(cors());
+
+  // 1. DNS-rebinding protection: validate Host header
+  app.use((req, res, next) => {
+    const hostname = extractHostName(req.headers.host);
+    if (!hostname || !allowedHosts.has(hostname)) {
+      res.status(403).json({
+        error: 'Forbidden: Host header is not in the allow-list.',
+      });
+      return;
+    }
+    next();
+  });
+
+  // 2. Strict Origin / CORS allow-list (replaces wide-open cors())
+  app.use((req, res, next) => {
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.trim() !== '') {
+      const normalizedOrigin = originHeader.trim().toLowerCase();
+      const host = (req.headers.host ?? '').trim().toLowerCase();
+      const isSameOrigin =
+        Boolean(host) &&
+        (normalizedOrigin === `http://${host}` || normalizedOrigin === `https://${host}`);
+      const isAllowed = isSameOrigin || staticAllowedOrigins.has(normalizedOrigin);
+
+      if (!isAllowed) {
+        // Emit NO CORS headers and reject /api and /mcp outright with 403
+        if (req.path.startsWith('/api') || req.path.startsWith('/mcp')) {
+          res.status(403).json({
+            error: 'Forbidden: Origin header is not in the allow-list.',
+          });
+          return;
+        }
+        next();
+        return;
+      }
+
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Admin-Token, Accept, Mcp-Session-Id'
+      );
+
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '5mb' }));
 
   // REST API
@@ -52,35 +147,40 @@ export function createApp(options?: {
       mailEngine,
       scheduler,
       adminToken: options?.adminToken,
+      nodeEnv: options?.nodeEnv,
     })
   );
 
   // Universal MCP Streamable HTTP endpoint (stateless per-request for maximum client compatibility)
-  app.post('/mcp', async (req, res) => {
-    const auth = resolveAuthFromHeaders(req.headers, db, options?.adminToken);
-    if (!auth) {
-      res.status(401).json({
-        jsonrpc: '2.0',
-        error: {
-          code: -32001,
-          message: 'Unauthorized: provide a valid Authorization: Bearer om_live_... token.',
-        },
-        id: null,
-      });
-      return;
-    }
-
-    const server = createOuranaMailMcpServer({ db, mailEngine, scheduler, auth });
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-    });
-
-    res.on('close', () => {
-      void transport.close();
-      void server.close();
-    });
-
+  app.post('/mcp', async (req, res, next) => {
     try {
+      const auth = resolveAuthFromHeaders(req.headers, db, {
+        adminToken: options?.adminToken,
+        remoteAddress: req.socket?.remoteAddress,
+        nodeEnv: options?.nodeEnv,
+      });
+      if (!auth) {
+        res.status(401).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32001,
+            message: 'Unauthorized: provide a valid Authorization: Bearer om_live_... token.',
+          },
+          id: null,
+        });
+        return;
+      }
+
+      const server = createOuranaMailMcpServer({ db, mailEngine, scheduler, auth });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+
+      res.on('close', () => {
+        void transport.close();
+        void server.close();
+      });
+
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
@@ -93,7 +193,9 @@ export function createApp(options?: {
           },
           id: null,
         });
+        return;
       }
+      next(err);
     }
   });
 
@@ -116,6 +218,17 @@ export function createApp(options?: {
       res.sendFile(path.join(webDist, 'index.html'));
     });
   }
+
+  // Final JSON 500 error-handling middleware
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const isProd = (options?.nodeEnv ?? process.env.NODE_ENV) === 'production';
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: isProd ? 'Internal server error' : message,
+      });
+    }
+  });
 
   return { app, db, mailEngine, scheduler };
 }

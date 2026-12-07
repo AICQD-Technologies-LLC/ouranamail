@@ -6,12 +6,11 @@ OuranaMail exposes a standard **Model Context Protocol (MCP)** server over **Str
 
 ## 1. Create a Scoped Token in OuranaMail
 1. Open the OuranaMail Web UI (`http://localhost:4545` or `https://mail.aicqd.com`).
-2. Go to **AI / MCP Tokens** -> **Create Token**.
-3. Recommended safe scopes for autonomous AI assistants:
+2. Go to **AI / MCP Plugins** -> **Create Scoped AI Token**.
+3. **Important Security Rule:** Leave `mail.send` **unchecked** for autonomous AI assistants! Granting `mail.send` lets an AI token approve and dispatch emails without a human click, bypassing the Human-in-the-Loop approval gate. Recommended safe scopes:
    - `mail.read` (read inbox & search)
    - `mail.draft` (save editable drafts)
    - `mail.schedule` (propose scheduled sends into your **AI Approval Queue**)
-   - Leave `mail.send` **unchecked** so a human always clicks **Approve** before any email leaves your mailbox!
 
 ---
 
@@ -48,15 +47,15 @@ For a hosted deployment at `https://mail.aicqd.com`:
 
 ## 3. Connect via Stdio (Claude Desktop / Local CLI Agents)
 
+Both the HTTP server and the stdio MCP process automatically load `<repo>/.env` and resolve relative `OURANAMAIL_DB_PATH` values against `<repo>/data/ouranamail.db`, so you don't need to duplicate your DB path or master key if `.env` exists at the repository root.
+
 ```json
 {
   "mcpServers": {
     "ouranamail": {
       "command": "node",
-      "args": ["D:/Visual Studio Projects/ouranamail/apps/server/dist/mcp/stdio.js"],
+      "args": ["/path/to/ouranamail/apps/server/dist/mcp/stdio.js"],
       "env": {
-        "OURANAMAIL_DB_PATH": "D:/Visual Studio Projects/ouranamail/data/ouranamail.db",
-        "OURANAMAIL_MASTER_KEY": "YOUR_MASTER_KEY",
         "OURANAMAIL_MCP_TOKEN": "om_live_YOUR_TOKEN_HERE"
       }
     }

@@ -1,4 +1,5 @@
-import 'dotenv/config';
+import { loadRepoEnv, resolveDbPath } from '../config/env.js';
+import { getMasterKey } from '../crypto/secrets.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { OuranaMailDB } from '../db/database.js';
 import { ImapSmtpMailEngine } from '../mail/engine.js';
@@ -6,8 +7,11 @@ import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { createOuranaMailMcpServer } from './server.js';
 import { ALL_SCOPES } from '../types.js';
 
+loadRepoEnv();
+
 async function main() {
-  const dbPath = process.env.OURANAMAIL_DB_PATH || './data/ouranamail.db';
+  getMasterKey();
+  const dbPath = resolveDbPath();
   const db = new OuranaMailDB(dbPath);
   const mailEngine = new ImapSmtpMailEngine(db);
   const scheduler = new ScheduleSendWorker(db, mailEngine);
@@ -30,7 +34,7 @@ async function main() {
     // Local stdio mode without token defaults to safe human-in-the-loop scopes (no auto-send)
     auth = {
       actor: 'mcp:local-stdio',
-      scopes: ['mail.read', 'mail.draft', 'mail.schedule'] as typeof ALL_SCOPES[number][],
+      scopes: ['mail.read', 'mail.draft', 'mail.schedule'] as (typeof ALL_SCOPES)[number][],
       isAdmin: false,
     };
   }

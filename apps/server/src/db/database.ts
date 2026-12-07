@@ -15,6 +15,9 @@ import {
 } from '../types.js';
 import { encryptSecret, generateApiToken, hashApiToken } from '../crypto/secrets.js';
 
+export const STUCK_SENDING_ERROR_MESSAGE =
+  'Interrupted during send; not retried automatically to avoid duplicates. Review and re-approve.';
+
 export class OuranaMailDB {
   public readonly db: DatabaseSync;
 
@@ -24,6 +27,7 @@ export class OuranaMailDB {
       fs.mkdirSync(dir, { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
@@ -88,6 +92,8 @@ export class OuranaMailDB {
         sent_at TEXT,
         smtp_message_id TEXT,
         error_message TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -118,6 +124,48 @@ export class OuranaMailDB {
 
       CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
     `);
+
+    // Guarded ALTER TABLE migrations for existing databases
+    const columns = this.db
+      .prepare('PRAGMA table_info(outbox)')
+      .all() as unknown as Array<{ name: string }>;
+    const colNames = new Set(columns.map((c) => c.name));
+
+    if (!colNames.has('attempt_count')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.has('next_attempt_at')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT;');
+    }
+
+    // One-time normalization of existing scheduled_for timestamps to canonical UTC ISO strings
+    this.normalizeExistingScheduledTimestamps();
+  }
+
+  public normalizeExistingScheduledTimestamps(): number {
+    const rows = this.db
+      .prepare('SELECT id, scheduled_for FROM outbox WHERE scheduled_for IS NOT NULL')
+      .all() as unknown as Array<{ id: string; scheduled_for: string }>;
+
+    let updated = 0;
+    const stmt = this.db.prepare('UPDATE outbox SET scheduled_for = ? WHERE id = ?');
+    for (const row of rows) {
+      const trimmed = row.scheduled_for.trim();
+      if (trimmed === '') {
+        stmt.run(null, row.id);
+        updated += 1;
+        continue;
+      }
+      const parsed = Date.parse(trimmed);
+      if (!Number.isNaN(parsed)) {
+        const canonical = new Date(parsed).toISOString();
+        if (canonical !== row.scheduled_for) {
+          stmt.run(canonical, row.id);
+          updated += 1;
+        }
+      }
+    }
+    return updated;
   }
 
   public close(): void {
@@ -350,13 +398,18 @@ export class OuranaMailDB {
     const id = `out_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     const approvedAt = input.approved_by ? now : null;
+    const normalizedSchedule =
+      input.scheduled_for && input.scheduled_for.trim() !== ''
+        ? new Date(input.scheduled_for).toISOString()
+        : null;
+
     this.db
       .prepare(
         `INSERT INTO outbox (
           id, account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html,
           status, scheduled_for, timezone, created_by, approved_by, approved_at,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          attempt_count, next_attempt_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
       )
       .run(
         id,
@@ -368,7 +421,7 @@ export class OuranaMailDB {
         input.body_text,
         input.body_html ?? '',
         input.status,
-        input.scheduled_for ?? null,
+        normalizedSchedule,
         input.timezone ?? 'America/Chicago',
         input.created_by,
         input.approved_by ?? null,
@@ -433,14 +486,25 @@ export class OuranaMailDB {
       sent_at: string | null;
       smtp_message_id: string | null;
       error_message: string | null;
+      attempt_count: number;
+      next_attempt_at: string | null;
     }>
   ): OutboxRecord | null {
     const existing = this.getOutboxItem(id);
     if (!existing) return null;
 
+    let normalizedSchedule = existing.scheduled_for;
+    if (patch.scheduled_for !== undefined) {
+      normalizedSchedule =
+        patch.scheduled_for && patch.scheduled_for.trim() !== ''
+          ? new Date(patch.scheduled_for).toISOString()
+          : null;
+    }
+
     const merged = {
       ...existing,
       ...patch,
+      scheduled_for: normalizedSchedule,
       updated_at: new Date().toISOString(),
     };
 
@@ -450,7 +514,8 @@ export class OuranaMailDB {
           to_addr = ?, cc_addr = ?, bcc_addr = ?, subject = ?,
           body_text = ?, body_html = ?, status = ?, scheduled_for = ?,
           timezone = ?, approved_by = ?, approved_at = ?, sent_at = ?,
-          smtp_message_id = ?, error_message = ?, updated_at = ?
+          smtp_message_id = ?, error_message = ?, attempt_count = ?,
+          next_attempt_at = ?, updated_at = ?
         WHERE id = ?`
       )
       .run(
@@ -468,6 +533,8 @@ export class OuranaMailDB {
         merged.sent_at,
         merged.smtp_message_id,
         merged.error_message,
+        merged.attempt_count,
+        merged.next_attempt_at,
         merged.updated_at,
         id
       );
@@ -480,16 +547,50 @@ export class OuranaMailDB {
     return Number(res.changes) > 0;
   }
 
+  public recoverStuckSendingEmails(
+    nowIso = new Date().toISOString(),
+    maxAgeMs = 10 * 60_000
+  ): number {
+    const cutoffIso = new Date(Date.parse(nowIso) - maxAgeMs).toISOString();
+    const stuck = this.db
+      .prepare(
+        `SELECT id, to_addr FROM outbox
+         WHERE status = 'sending' AND updated_at < ?`
+      )
+      .all(cutoffIso) as unknown as Array<{ id: string; to_addr: string }>;
+
+    for (const row of stuck) {
+      this.db
+        .prepare(
+          `UPDATE outbox
+           SET status = 'failed', error_message = ?, next_attempt_at = NULL, updated_at = ?
+           WHERE id = ? AND status = 'sending'`
+        )
+        .run(STUCK_SENDING_ERROR_MESSAGE, nowIso, row.id);
+      this.logAudit({
+        actor: 'scheduler',
+        action: 'email.stuck_recovered',
+        target_type: 'outbox',
+        target_id: row.id,
+        details: `Marked failed after >10m in sending state (to ${row.to_addr})`,
+      });
+    }
+    return stuck.length;
+  }
+
   public claimDueScheduledEmails(nowIso = new Date().toISOString()): OutboxRecord[] {
     const due = this.db
       .prepare(
         `SELECT * FROM outbox
          WHERE status = 'scheduled'
-           AND (scheduled_for IS NULL OR scheduled_for <= ?)
-         ORDER BY scheduled_for ASC
+           AND (
+             (next_attempt_at IS NULL AND (scheduled_for IS NULL OR scheduled_for <= ?))
+             OR (next_attempt_at IS NOT NULL AND next_attempt_at <= ?)
+           )
+         ORDER BY COALESCE(next_attempt_at, scheduled_for) ASC
          LIMIT 20`
       )
-      .all(nowIso) as unknown as OutboxRecord[];
+      .all(nowIso, nowIso) as unknown as OutboxRecord[];
 
     const claimed: OutboxRecord[] = [];
     for (const item of due) {

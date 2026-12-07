@@ -35,7 +35,7 @@ export function createOuranaMailMcpServer(deps: {
 
   const server = new McpServer({
     name: 'ouranamail',
-    version: '0.1.0',
+    version: '0.1.1',
   });
 
   server.tool(
@@ -304,22 +304,49 @@ export function createOuranaMailMcpServer(deps: {
 
   server.tool(
     'ouranamail_approve_email',
-    'Approve a pending_approval or draft email so the scheduler dispatches it (requires mail.send scope).',
+    'Approve a draft or pending_approval email so the scheduler dispatches it (requires mail.send scope). If send_now is false, scheduled_for must be provided or already set.',
     {
       outbox_id: z.string().min(1),
       send_now: z.boolean().optional().default(false),
+      scheduled_for: z
+        .string()
+        .optional()
+        .describe('Optional ISO-8601 timestamp (required when send_now is false and item has no scheduled_for)'),
     },
     async (args) => {
       assertScope(auth, 'mail.send');
       const existing = db.getOutboxItem(args.outbox_id);
       if (!existing) throw new Error(`Outbox item '${args.outbox_id}' not found.`);
 
+      if (existing.status !== 'draft' && existing.status !== 'pending_approval') {
+        throw new Error(
+          `409 Conflict: Only 'draft' or 'pending_approval' items can be approved (current status: '${existing.status}').`
+        );
+      }
+
+      let normalizedOverride: string | null = null;
+      if (args.scheduled_for !== undefined && args.scheduled_for.trim() !== '') {
+        const parsedMs = Date.parse(args.scheduled_for);
+        if (Number.isNaN(parsedMs)) {
+          throw new Error(`400 Bad Request: Invalid scheduled_for '${args.scheduled_for}'.`);
+        }
+        normalizedOverride = new Date(parsedMs).toISOString();
+      }
+
+      const targetSchedule = normalizedOverride ?? existing.scheduled_for;
+      if (!args.send_now && !targetSchedule) {
+        throw new Error('400 Bad Request: scheduled_for required when send_now is false.');
+      }
+
       const now = new Date().toISOString();
       const updated = db.updateOutboxItem(args.outbox_id, {
         status: 'scheduled',
-        scheduled_for: args.send_now ? now : existing.scheduled_for ?? now,
+        scheduled_for: args.send_now ? now : targetSchedule!,
         approved_by: auth.actor,
         approved_at: now,
+        attempt_count: 0,
+        next_attempt_at: null,
+        error_message: null,
       });
 
       db.logAudit({
@@ -327,7 +354,9 @@ export function createOuranaMailMcpServer(deps: {
         action: 'outbox.approved',
         target_type: 'outbox',
         target_id: args.outbox_id,
-        details: args.send_now ? 'Approved for immediate send' : 'Approved for scheduled send',
+        details: args.send_now
+          ? 'Approved for immediate send'
+          : `Approved for scheduled send (${targetSchedule})`,
       });
 
       let dispatch = null;

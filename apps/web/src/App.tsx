@@ -17,8 +17,25 @@ import {
   Reply,
   FlaskConical,
   Plug,
+  Lock,
+  LogOut,
+  ImageOff,
+  Eye,
 } from 'lucide-react';
-import { api } from './lib/api';
+import {
+  api,
+  ApiError,
+  clearStoredAdminToken,
+  getStoredAdminToken,
+  setStoredAdminToken,
+} from './lib/api';
+import {
+  COMMON_TIMEZONES,
+  formatInTimeZone,
+  formatLocalTimePreview,
+  nextMorningInZone,
+  zonedWallTimeToUtcIso,
+} from './lib/timezone';
 import {
   AuditLogRecord,
   HealthInfo,
@@ -33,19 +50,45 @@ import { TokensPanel } from './components/TokensPanel';
 
 type NavView = 'inbox' | 'approvals' | 'scheduled' | 'drafts' | 'sent' | 'tokens';
 
-function formatTime(iso: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return d.toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+function sanitizeEmailHtml(
+  rawHtml: string,
+  allowRemoteImages: boolean
+): { html: string; blockedCount: number } {
+  if (!rawHtml) return { html: '', blockedCount: 0 };
+  let blockedCount = 0;
+
+  if (!allowRemoteImages) {
+    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+      const attr = data.attrName.toLowerCase();
+      const val = (data.attrValue || '').trim();
+      const isRemoteUrl = /^(https?:)?\/\//i.test(val);
+      if (
+        (node.tagName === 'IMG' && (attr === 'src' || attr === 'srcset') && isRemoteUrl) ||
+        (attr === 'background' && isRemoteUrl)
+      ) {
+        blockedCount += 1;
+        data.keepAttr = false;
+      }
+    });
+  }
+
+  try {
+    const html = DOMPurify.sanitize(rawHtml);
+    return { html, blockedCount };
+  } finally {
+    if (!allowRemoteImages) {
+      DOMPurify.removeHook('uponSanitizeAttribute');
+    }
+  }
 }
 
 export function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [loginInput, setLoginInput] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
+
   const [accounts, setAccounts] = useState<PublicAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [view, setView] = useState<NavView>('inbox');
@@ -58,10 +101,16 @@ export function App() {
   const [search, setSearch] = useState('');
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const [selectedOutboxId, setSelectedOutboxId] = useState<string | null>(null);
+  const [loadRemoteImages, setLoadRemoteImages] = useState(false);
 
-  // Editable state for outbox detail
+  // Editable state for outbox detail & draft schedule picker
   const [editSubject, setEditSubject] = useState('');
   const [editBody, setEditBody] = useState('');
+  const [showApproveScheduler, setShowApproveScheduler] = useState(false);
+  const [approveTimezone, setApproveTimezone] = useState('America/Chicago');
+  const [approveLocalTime, setApproveLocalTime] = useState(() =>
+    nextMorningInZone('America/Chicago', 8, 30)
+  );
 
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [composerProps, setComposerProps] = useState<{
@@ -79,23 +128,40 @@ export function App() {
     setTimeout(() => setBanner(null), 3500);
   };
 
+  const handleAuthError = (err: unknown): boolean => {
+    if (err instanceof ApiError && err.status === 401) {
+      clearStoredAdminToken();
+      setNeedsLogin(true);
+      return true;
+    }
+    return false;
+  };
+
   const refreshAll = async (accountFilter = selectedAccountId) => {
     try {
-      const [h, accRes, msgRes, outRes, tokRes, audRes] = await Promise.all([
-        api.health(),
+      const h = await api.health();
+      setHealth(h);
+
+      if (h.admin_auth_required && !getStoredAdminToken()) {
+        setNeedsLogin(true);
+        return;
+      }
+
+      const [accRes, msgRes, outRes, tokRes, audRes] = await Promise.all([
         api.listAccounts(),
         api.listMessages({ account_id: accountFilter || undefined, q: search || undefined }),
         api.listOutbox({ account_id: accountFilter || undefined }),
         api.listTokens(),
         api.listAudit(),
       ]);
-      setHealth(h);
+      setNeedsLogin(false);
       setAccounts(accRes.accounts);
       setMessages(msgRes.messages);
       setOutbox(outRes.items);
       setTokens(tokRes.tokens);
       setAuditLogs(audRes.logs);
     } catch (err) {
+      if (handleAuthError(err)) return;
       flash(err instanceof Error ? err.message : 'Failed to load data');
     }
   };
@@ -103,6 +169,54 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, [selectedAccountId]);
+
+  // Auto-refresh outbox every 20s while any item is scheduled or sending
+  const hasActiveScheduled = useMemo(
+    () => outbox.some((o) => o.status === 'scheduled' || o.status === 'sending'),
+    [outbox]
+  );
+
+  useEffect(() => {
+    if (!hasActiveScheduled || needsLogin) return;
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveScheduled, needsLogin, selectedAccountId]);
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setLoggingIn(true);
+    setStoredAdminToken(loginInput);
+    try {
+      await api.listAccounts();
+      setLoginInput('');
+      setNeedsLogin(false);
+      await refreshAll();
+    } catch (err) {
+      clearStoredAdminToken();
+      setLoginError(
+        err instanceof ApiError && err.status === 401
+          ? 'Invalid admin token. Please check OURANAMAIL_ADMIN_TOKEN.'
+          : err instanceof Error
+          ? err.message
+          : 'Sign in failed'
+      );
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    clearStoredAdminToken();
+    setAccounts([]);
+    setMessages([]);
+    setOutbox([]);
+    setTokens([]);
+    setAuditLogs([]);
+    setNeedsLogin(true);
+  };
 
   const pendingApprovals = useMemo(
     () => outbox.filter((o) => o.status === 'pending_approval'),
@@ -151,11 +265,28 @@ export function App() {
   );
 
   useEffect(() => {
+    setLoadRemoteImages(false);
+  }, [selectedMessageId]);
+
+  useEffect(() => {
     if (selectedOutbox) {
       setEditSubject(selectedOutbox.subject);
       setEditBody(selectedOutbox.body_text);
+      setShowApproveScheduler(false);
+      const tz = selectedOutbox.timezone || 'America/Chicago';
+      setApproveTimezone(tz);
+      setApproveLocalTime(nextMorningInZone(tz, 8, 30));
     }
   }, [selectedOutbox?.id]);
+
+  const approvePreview = useMemo(() => {
+    try {
+      const utcIso = zonedWallTimeToUtcIso(approveLocalTime, approveTimezone);
+      return { utcIso, localPreview: formatLocalTimePreview(utcIso) };
+    } catch {
+      return null;
+    }
+  }, [approveLocalTime, approveTimezone]);
 
   const handleSync = async () => {
     const target = selectedAccountId || accounts[0]?.id;
@@ -169,23 +300,82 @@ export function App() {
       flash(`Synced ${res.synced} message(s) from IMAP.`);
       await refreshAll();
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'IMAP sync failed');
+      if (!handleAuthError(err)) {
+        flash(err instanceof Error ? err.message : 'IMAP sync failed');
+      }
     } finally {
       setSyncing(false);
     }
   };
 
   const handleSeedDemo = async () => {
-    await api.seedDemo();
-    flash('Loaded Sandbox Demo inbox + AI Approval Queue item!');
-    setView('approvals');
-    await refreshAll();
+    try {
+      await api.seedDemo();
+      flash('Loaded Sandbox Demo inbox + AI Approval Queue item!');
+      setView('approvals');
+      await refreshAll();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        flash(err instanceof Error ? err.message : 'Failed to load demo');
+      }
+    }
   };
 
-  const sanitizedHtml = useMemo(() => {
-    if (!selectedMessage?.html_body) return '';
-    return DOMPurify.sanitize(selectedMessage.html_body);
-  }, [selectedMessage?.html_body]);
+  const sanitizedEmail = useMemo(() => {
+    if (!selectedMessage?.html_body) return { html: '', blockedCount: 0 };
+    return sanitizeEmailHtml(selectedMessage.html_body, loadRemoteImages);
+  }, [selectedMessage?.html_body, loadRemoteImages]);
+
+  if (needsLogin) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+        <form
+          onSubmit={handleLoginSubmit}
+          className="w-full max-w-md space-y-5 rounded-2xl border border-slate-800 bg-slate-900 p-7 shadow-2xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 shadow-lg shadow-indigo-600/30">
+              <Lock className="h-5 w-5 text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-white">Sign in to OuranaMail</h1>
+              <p className="text-xs text-slate-400">
+                Enter your <code className="text-indigo-300">OURANAMAIL_ADMIN_TOKEN</code> to unlock
+                the mailbox and AI Approval Queue.
+              </p>
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-300">Admin Token</label>
+            <input
+              type="password"
+              required
+              autoFocus
+              value={loginInput}
+              onChange={(e) => setLoginInput(e.target.value)}
+              placeholder="••••••••••••••••••••"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
+            />
+          </div>
+
+          {loginError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {loginError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loggingIn || !loginInput.trim()}
+            className="w-full rounded-xl bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {loggingIn ? 'Verifying...' : 'Sign In'}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
@@ -201,6 +391,15 @@ export function App() {
               <div className="text-[11px] text-slate-400">Open-Source AI + MCP Mail</div>
             </div>
           </div>
+          {health?.admin_auth_required && (
+            <button
+              onClick={handleSignOut}
+              title="Sign out"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         <div className="p-3">
@@ -215,7 +414,12 @@ export function App() {
         <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-1">
           {(
             [
-              { id: 'inbox', label: 'Inbox', icon: Inbox, count: messages.filter((m) => !m.is_read).length },
+              {
+                id: 'inbox',
+                label: 'Inbox',
+                icon: Inbox,
+                count: messages.filter((m) => !m.is_read).length,
+              },
               {
                 id: 'approvals',
                 label: 'AI Approval Queue',
@@ -226,7 +430,12 @@ export function App() {
               { id: 'scheduled', label: 'Scheduled', icon: Clock, count: scheduledItems.length },
               { id: 'drafts', label: 'Drafts', icon: FileEdit, count: draftItems.length },
               { id: 'sent', label: 'Sent & History', icon: Send, count: sentItems.length },
-              { id: 'tokens', label: 'AI / MCP Plugins', icon: KeyRound, count: tokens.filter((t) => !t.revoked_at).length },
+              {
+                id: 'tokens',
+                label: 'AI / MCP Plugins',
+                icon: KeyRound,
+                count: tokens.filter((t) => !t.revoked_at).length,
+              },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -406,7 +615,7 @@ export function App() {
                             {m.from_addr}
                           </span>
                           <span className="shrink-0 text-[11px] text-slate-500">
-                            {formatTime(m.received_at)}
+                            {formatInTimeZone(m.received_at)}
                           </span>
                         </div>
                         <div
@@ -460,8 +669,8 @@ export function App() {
                         <span>by {item.created_by}</span>
                         <span>
                           {item.scheduled_for
-                            ? `Sched: ${formatTime(item.scheduled_for)}`
-                            : formatTime(item.created_at)}
+                            ? `Sched: ${formatInTimeZone(item.scheduled_for, item.timezone)}`
+                            : formatInTimeZone(item.created_at)}
                         </span>
                       </div>
                     </button>
@@ -473,7 +682,7 @@ export function App() {
             {/* Pane 3: Reader / Approval Action Pane */}
             <main className="flex flex-1 flex-col overflow-y-auto bg-slate-950 p-6">
               {view === 'inbox' && selectedMessage ? (
-                <div className="mx-auto w-full max-w-3xl space-y-5">
+                <div className="mx-auto w-full max-w-3xl space-y-4">
                   <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
                     <div>
                       <h1 className="text-lg font-semibold text-white">{selectedMessage.subject}</h1>
@@ -486,7 +695,7 @@ export function App() {
                         </div>
                         <div>
                           <span className="text-slate-500">Received:</span>{' '}
-                          {formatTime(selectedMessage.received_at)}
+                          {formatInTimeZone(selectedMessage.received_at)}
                         </div>
                       </div>
                     </div>
@@ -506,11 +715,27 @@ export function App() {
                     </button>
                   </div>
 
-                  {sanitizedHtml ? (
+                  {sanitizedEmail.blockedCount > 0 && !loadRemoteImages && (
+                    <div className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+                      <span className="inline-flex items-center gap-2">
+                        <ImageOff className="h-4 w-4 text-amber-400" />
+                        Blocked {sanitizedEmail.blockedCount} remote image(s) to prevent tracking
+                        pixels.
+                      </span>
+                      <button
+                        onClick={() => setLoadRemoteImages(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-500/30"
+                      >
+                        <Eye className="h-3.5 w-3.5" /> Load images
+                      </button>
+                    </div>
+                  )}
+
+                  {sanitizedEmail.html ? (
                     <iframe
                       title="Email content"
                       sandbox="allow-popups allow-popups-to-escape-sandbox"
-                      srcDoc={`<style>body{font-family:system-ui,sans-serif;color:#e2e8f0;background:#0f172a;padding:16px;line-height:1.6;}a{color:#818cf8;}</style>${sanitizedHtml}`}
+                      srcDoc={`<style>body{font-family:system-ui,sans-serif;color:#e2e8f0;background:#0f172a;padding:16px;line-height:1.6;}a{color:#818cf8;}</style>${sanitizedEmail.html}`}
                       className="h-[65vh] w-full rounded-xl border border-slate-800 bg-slate-900"
                     />
                   ) : (
@@ -523,13 +748,18 @@ export function App() {
                 <div className="mx-auto w-full max-w-3xl space-y-5">
                   <div className="flex items-start justify-between gap-4 border-b border-slate-800 pb-4">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-indigo-300">
                           {selectedOutbox.created_by}
                         </span>
                         <span className="text-xs text-slate-400">
-                          Target time: {formatTime(selectedOutbox.scheduled_for)} (
-                          {selectedOutbox.timezone})
+                          Target time:{' '}
+                          {selectedOutbox.scheduled_for
+                            ? `${formatInTimeZone(
+                                selectedOutbox.scheduled_for,
+                                selectedOutbox.timezone
+                              )} (${selectedOutbox.timezone})`
+                            : 'Not scheduled yet'}
                         </span>
                       </div>
                       <div className="mt-2 text-xs text-slate-400">
@@ -543,6 +773,10 @@ export function App() {
                         <>
                           <button
                             onClick={async () => {
+                              if (!selectedOutbox.scheduled_for) {
+                                setShowApproveScheduler(true);
+                                return;
+                              }
                               await api.updateOutbox(selectedOutbox.id, {
                                 subject: editSubject,
                                 body_text: editBody,
@@ -572,7 +806,7 @@ export function App() {
                           <button
                             onClick={async () => {
                               await api.rejectOutbox(selectedOutbox.id);
-                              flash('Rejected AI proposal.');
+                              flash('Rejected proposal.');
                               await refreshAll();
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/10"
@@ -580,6 +814,18 @@ export function App() {
                             <XCircle className="h-3.5 w-3.5" /> Reject
                           </button>
                         </>
+                      )}
+                      {selectedOutbox.status === 'scheduled' && (
+                        <button
+                          onClick={async () => {
+                            await api.rejectOutbox(selectedOutbox.id, 'Cancelled before send');
+                            flash('Cancelled scheduled email.');
+                            await refreshAll();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/10"
+                        >
+                          <XCircle className="h-3.5 w-3.5" /> Cancel Schedule
+                        </button>
                       )}
                       <button
                         onClick={async () => {
@@ -594,6 +840,94 @@ export function App() {
                     </div>
                   </div>
 
+                  {/* Inline schedule picker when approving a draft that has no scheduled_for */}
+                  {showApproveScheduler && (
+                    <div className="space-y-3 rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-4">
+                      <div className="text-xs font-semibold text-indigo-200">
+                        Choose a delivery time to approve & schedule this draft:
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {(['America/New_York', 'America/Chicago', 'America/Los_Angeles'] as const).map(
+                          (tz) => (
+                            <button
+                              key={tz}
+                              type="button"
+                              onClick={() => {
+                                setApproveTimezone(tz);
+                                setApproveLocalTime(nextMorningInZone(tz, 8, 30));
+                              }}
+                              className="rounded-md border border-indigo-500/40 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-400"
+                            >
+                              Tomorrow 8:30 AM{' '}
+                              {tz === 'America/New_York'
+                                ? 'ET'
+                                : tz === 'America/Chicago'
+                                ? 'CT'
+                                : 'PT'}
+                            </button>
+                          )
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <input
+                          type="datetime-local"
+                          value={approveLocalTime}
+                          onChange={(e) => setApproveLocalTime(e.target.value)}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                        />
+                        <select
+                          value={approveTimezone}
+                          onChange={(e) => setApproveTimezone(e.target.value)}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                        >
+                          {COMMON_TIMEZONES.map((tz) => (
+                            <option key={tz.id} value={tz.id}>
+                              {tz.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {approvePreview && (
+                        <p className="text-xs text-indigo-200">
+                          Will send at{' '}
+                          <span className="font-semibold">{approvePreview.localPreview}</span> your
+                          local time
+                        </p>
+                      )}
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={!approvePreview}
+                          onClick={async () => {
+                            if (!approvePreview) return;
+                            await api.updateOutbox(selectedOutbox.id, {
+                              subject: editSubject,
+                              body_text: editBody,
+                              timezone: approveTimezone,
+                            });
+                            await api.approveOutbox(selectedOutbox.id, {
+                              send_now: false,
+                              scheduled_for: approvePreview.utcIso,
+                            });
+                            setShowApproveScheduler(false);
+                            flash('Draft approved & scheduled!');
+                            await refreshAll();
+                          }}
+                          className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                        >
+                          Confirm Schedule
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowApproveScheduler(false)}
+                          className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {selectedOutbox.error_message && (
                     <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
                       Error / Note: {selectedOutbox.error_message}
@@ -602,7 +936,7 @@ export function App() {
 
                   {selectedOutbox.smtp_message_id && (
                     <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
-                      Delivered at {formatTime(selectedOutbox.sent_at)} • SMTP Message-ID:{' '}
+                      Delivered at {formatInTimeZone(selectedOutbox.sent_at)} • SMTP Message-ID:{' '}
                       <code>{selectedOutbox.smtp_message_id}</code>
                     </div>
                   )}
@@ -612,7 +946,7 @@ export function App() {
                       <label className="mb-1 block text-xs text-slate-400">Subject</label>
                       <input
                         value={editSubject}
-                        disabled={selectedOutbox.status === 'sent'}
+                        disabled={selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'}
                         onChange={(e) => setEditSubject(e.target.value)}
                         className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-indigo-500 disabled:opacity-60"
                       />
@@ -622,12 +956,12 @@ export function App() {
                       <textarea
                         rows={12}
                         value={editBody}
-                        disabled={selectedOutbox.status === 'sent'}
+                        disabled={selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'}
                         onChange={(e) => setEditBody(e.target.value)}
                         className="w-full rounded-xl border border-slate-800 bg-slate-900 p-4 text-sm leading-relaxed text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
                       />
                     </div>
-                    {selectedOutbox.status !== 'sent' && (
+                    {selectedOutbox.status !== 'sent' && selectedOutbox.status !== 'sending' && (
                       <button
                         onClick={async () => {
                           await api.updateOutbox(selectedOutbox.id, {
@@ -646,7 +980,7 @@ export function App() {
                 </div>
               ) : (
                 <div className="flex h-full flex-col items-center justify-center text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-900 border border-slate-800">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-800 bg-slate-900">
                     <Sparkles className="h-5 w-5 text-indigo-400" />
                   </div>
                   <h2 className="mt-4 text-sm font-semibold text-white">

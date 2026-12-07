@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Request, Response, NextFunction, RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import {
   createAuthMiddleware,
@@ -9,6 +9,26 @@ import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+const OptionalScheduledForSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+  z
+    .string()
+    .refine((s) => !Number.isNaN(Date.parse(s)), {
+      message: 'scheduled_for must be a valid ISO-8601 date string',
+    })
+    .transform((s) => new Date(s).toISOString())
+    .nullable()
+    .optional()
+);
 
 const CreateAccountSchema = z.object({
   label: z.string().min(1).max(80),
@@ -32,10 +52,8 @@ const CreateOutboxSchema = z.object({
   subject: z.string().min(1),
   body_text: z.string().min(1),
   body_html: z.string().optional().default(''),
-  mode: z
-    .enum(['draft', 'propose', 'schedule', 'send_now'])
-    .default('draft'),
-  scheduled_for: z.string().nullable().optional(),
+  mode: z.enum(['draft', 'propose', 'schedule', 'send_now']).default('draft'),
+  scheduled_for: OptionalScheduledForSchema,
   timezone: z.string().optional().default('America/Chicago'),
 });
 
@@ -46,8 +64,13 @@ const UpdateOutboxSchema = z.object({
   subject: z.string().min(1).optional(),
   body_text: z.string().min(1).optional(),
   body_html: z.string().optional(),
-  scheduled_for: z.string().nullable().optional(),
+  scheduled_for: OptionalScheduledForSchema,
   timezone: z.string().optional(),
+});
+
+const ApproveOutboxSchema = z.object({
+  send_now: z.boolean().optional().default(false),
+  scheduled_for: OptionalScheduledForSchema,
 });
 
 const CreateTokenSchema = z.object({
@@ -62,8 +85,9 @@ export function createApiRouter(deps: {
   mailEngine: MailEngine;
   scheduler: ScheduleSendWorker;
   adminToken?: string;
+  nodeEnv?: string;
 }): Router {
-  const { db, mailEngine, scheduler, adminToken } = deps;
+  const { db, mailEngine, scheduler, adminToken, nodeEnv } = deps;
   const router = Router();
 
   // Public health & capability metadata
@@ -71,7 +95,7 @@ export function createApiRouter(deps: {
     res.json({
       ok: true,
       name: 'OuranaMail',
-      version: '0.1.0',
+      version: '0.1.1',
       public_url: process.env.OURANAMAIL_PUBLIC_URL || 'http://localhost:4545',
       admin_auth_required: Boolean(
         (adminToken ?? process.env.OURANAMAIL_ADMIN_TOKEN ?? '').trim()
@@ -81,7 +105,7 @@ export function createApiRouter(deps: {
   });
 
   // Protect all remaining /api routes
-  router.use(createAuthMiddleware(db, adminToken));
+  router.use(createAuthMiddleware(db, { adminToken, nodeEnv }));
 
   // ---------- Accounts ----------
 
@@ -106,46 +130,54 @@ export function createApiRouter(deps: {
     res.status(201).json({ account });
   });
 
-  router.post('/accounts/:id/test', requireAdmin, async (req, res) => {
-    const account = db.getAccountInternal(String(req.params.id));
-    if (!account) {
-      res.status(404).json({ error: 'Account not found' });
-      return;
-    }
-    try {
-      const result = await mailEngine.testConnection(account);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(502).json({
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
+  router.post(
+    '/accounts/:id/test',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const account = db.getAccountInternal(String(req.params.id));
+      if (!account) {
+        res.status(404).json({ error: 'Account not found' });
+        return;
+      }
+      try {
+        const result = await mailEngine.testConnection(account);
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })
+  );
 
-  router.post('/accounts/:id/sync', requireScope('mail.read'), async (req, res) => {
-    const account = db.getAccountInternal(String(req.params.id));
-    if (!account) {
-      res.status(404).json({ error: 'Account not found' });
-      return;
-    }
-    try {
-      const result = await mailEngine.syncInbox(account, 40);
-      db.logAudit({
-        actor: req.ouranaAuth!.actor,
-        action: 'account.sync',
-        target_type: 'account',
-        target_id: account.id,
-        details: `Synced ${result.synced} message(s)`,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(502).json({
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
+  router.post(
+    '/accounts/:id/sync',
+    requireScope('mail.read'),
+    asyncHandler(async (req, res) => {
+      const account = db.getAccountInternal(String(req.params.id));
+      if (!account) {
+        res.status(404).json({ error: 'Account not found' });
+        return;
+      }
+      try {
+        const result = await mailEngine.syncInbox(account, 40);
+        db.logAudit({
+          actor: req.ouranaAuth!.actor,
+          action: 'account.sync',
+          target_type: 'account',
+          target_id: account.id,
+          details: `Synced ${result.synced} message(s)`,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })
+  );
 
   router.delete('/accounts/:id', requireAdmin, (req, res) => {
     const deleted = db.deleteAccount(String(req.params.id));
@@ -216,83 +248,90 @@ export function createApiRouter(deps: {
     res.json({ items });
   });
 
-  router.post('/outbox', async (req, res) => {
-    const parsed = CreateOutboxSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid outbox payload', details: parsed.error.flatten() });
-      return;
-    }
-    const data = parsed.data;
-    const auth = req.ouranaAuth!;
+  router.post(
+    '/outbox',
+    asyncHandler(async (req, res) => {
+      const parsed = CreateOutboxSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid outbox payload', details: parsed.error.flatten() });
+        return;
+      }
+      const data = parsed.data;
+      const auth = req.ouranaAuth!;
 
-    const account = db.getAccountInternal(data.account_id);
-    if (!account) {
-      res.status(404).json({ error: 'Account not found' });
-      return;
-    }
+      const account = db.getAccountInternal(data.account_id);
+      if (!account) {
+        res.status(404).json({ error: 'Account not found' });
+        return;
+      }
 
-    // Scope enforcement by requested mode
-    const requiredScope: TokenScope =
-      data.mode === 'draft'
-        ? 'mail.draft'
-        : data.mode === 'propose'
-        ? 'mail.schedule'
-        : 'mail.send';
+      const requiredScope: TokenScope =
+        data.mode === 'draft'
+          ? 'mail.draft'
+          : data.mode === 'propose'
+          ? 'mail.schedule'
+          : 'mail.send';
 
-    if (!auth.isAdmin && !auth.scopes.includes(requiredScope)) {
-      res.status(403).json({
-        error: `Insufficient token scope: mode '${data.mode}' requires '${requiredScope}'.`,
-        required_scope: requiredScope,
+      if (!auth.isAdmin && !auth.scopes.includes(requiredScope)) {
+        res.status(403).json({
+          error: `Insufficient token scope: mode '${data.mode}' requires '${requiredScope}'.`,
+          required_scope: requiredScope,
+        });
+        return;
+      }
+
+      if (data.mode === 'schedule' && !data.scheduled_for) {
+        res.status(400).json({ error: 'scheduled_for required when mode is schedule' });
+        return;
+      }
+
+      let status: OutboxStatus = 'draft';
+      let scheduledFor: string | null = data.scheduled_for ?? null;
+      let approvedBy: string | null = null;
+
+      if (data.mode === 'propose') {
+        status = 'pending_approval';
+        scheduledFor = data.scheduled_for ?? null;
+      } else if (data.mode === 'schedule') {
+        status = 'scheduled';
+        scheduledFor = data.scheduled_for!;
+        approvedBy = auth.actor;
+      } else if (data.mode === 'send_now') {
+        status = 'scheduled';
+        scheduledFor = new Date().toISOString();
+        approvedBy = auth.actor;
+      }
+
+      const item = db.createOutboxItem({
+        account_id: data.account_id,
+        to_addr: data.to_addr,
+        cc_addr: data.cc_addr,
+        bcc_addr: data.bcc_addr,
+        subject: data.subject,
+        body_text: data.body_text,
+        body_html: data.body_html,
+        status,
+        scheduled_for: scheduledFor,
+        timezone: data.timezone,
+        created_by: auth.actor,
+        approved_by: approvedBy,
       });
-      return;
-    }
 
-    let status: OutboxStatus = 'draft';
-    let scheduledFor: string | null = data.scheduled_for ?? null;
-    let approvedBy: string | null = null;
+      db.logAudit({
+        actor: auth.actor,
+        action: `outbox.${data.mode}`,
+        target_type: 'outbox',
+        target_id: item.id,
+        details: `To ${data.to_addr}: ${data.subject}`,
+      });
 
-    if (data.mode === 'propose') {
-      status = 'pending_approval';
-      scheduledFor = scheduledFor ?? new Date().toISOString();
-    } else if (data.mode === 'schedule') {
-      status = 'scheduled';
-      scheduledFor = scheduledFor ?? new Date().toISOString();
-      approvedBy = auth.actor;
-    } else if (data.mode === 'send_now') {
-      status = 'scheduled';
-      scheduledFor = new Date().toISOString();
-      approvedBy = auth.actor;
-    }
+      if (data.mode === 'send_now') {
+        await scheduler.tick();
+      }
 
-    const item = db.createOutboxItem({
-      account_id: data.account_id,
-      to_addr: data.to_addr,
-      cc_addr: data.cc_addr,
-      bcc_addr: data.bcc_addr,
-      subject: data.subject,
-      body_text: data.body_text,
-      body_html: data.body_html,
-      status,
-      scheduled_for: scheduledFor,
-      timezone: data.timezone,
-      created_by: auth.actor,
-      approved_by: approvedBy,
-    });
-
-    db.logAudit({
-      actor: auth.actor,
-      action: `outbox.${data.mode}`,
-      target_type: 'outbox',
-      target_id: item.id,
-      details: `To ${data.to_addr}: ${data.subject}`,
-    });
-
-    if (data.mode === 'send_now') {
-      await scheduler.tick();
-    }
-
-    res.status(201).json({ item: db.getOutboxItem(item.id) ?? item });
-  });
+      res.status(201).json({ item: db.getOutboxItem(item.id) ?? item });
+    })
+  );
 
   router.patch('/outbox/:id', requireScope('mail.draft'), (req, res) => {
     const parsed = UpdateOutboxSchema.safeParse(req.body);
@@ -310,49 +349,104 @@ export function createApiRouter(deps: {
       return;
     }
 
-    const updated = db.updateOutboxItem(existing.id, parsed.data);
+    const auth = req.ouranaAuth!;
+    // Non-admin tokens may ONLY edit draft or pending_approval items (prevents approval bypass)
+    if (
+      !auth.isAdmin &&
+      existing.status !== 'draft' &&
+      existing.status !== 'pending_approval'
+    ) {
+      res.status(403).json({
+        error: `Non-admin tokens may only edit 'draft' or 'pending_approval' items (current status: '${existing.status}').`,
+      });
+      return;
+    }
+
+    const patch: Parameters<OuranaMailDB['updateOutboxItem']>[1] = { ...parsed.data };
+
+    // Editing a scheduled item: admin keeps scheduled + refreshes approval audit; non-admin resets to pending_approval
+    if (existing.status === 'scheduled') {
+      if (auth.isAdmin) {
+        patch.approved_by = auth.actor;
+        patch.approved_at = new Date().toISOString();
+      } else {
+        patch.status = 'pending_approval';
+        patch.approved_by = null;
+        patch.approved_at = null;
+      }
+    }
+
+    const updated = db.updateOutboxItem(existing.id, patch);
     db.logAudit({
-      actor: req.ouranaAuth!.actor,
+      actor: auth.actor,
       action: 'outbox.update',
       target_type: 'outbox',
       target_id: existing.id,
+      details: existing.status === 'scheduled' ? 'Edited scheduled email' : '',
     });
     res.json({ item: updated });
   });
 
-  router.post('/outbox/:id/approve', requireScope('mail.send'), async (req, res) => {
-    const existing = db.getOutboxItem(String(req.params.id));
-    if (!existing) {
-      res.status(404).json({ error: 'Outbox item not found' });
-      return;
-    }
-    const sendNow = Boolean(req.body?.send_now);
-    const customSchedule =
-      typeof req.body?.scheduled_for === 'string' ? req.body.scheduled_for : null;
-    const now = new Date().toISOString();
+  router.post(
+    '/outbox/:id/approve',
+    requireScope('mail.send'),
+    asyncHandler(async (req, res) => {
+      const parsed = ApproveOutboxSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid approve payload', details: parsed.error.flatten() });
+        return;
+      }
 
-    db.updateOutboxItem(existing.id, {
-      status: 'scheduled',
-      scheduled_for: sendNow ? now : customSchedule ?? existing.scheduled_for ?? now,
-      approved_by: req.ouranaAuth!.actor,
-      approved_at: now,
-      error_message: null,
-    });
+      const existing = db.getOutboxItem(String(req.params.id));
+      if (!existing) {
+        res.status(404).json({ error: 'Outbox item not found' });
+        return;
+      }
 
-    db.logAudit({
-      actor: req.ouranaAuth!.actor,
-      action: 'outbox.approve',
-      target_type: 'outbox',
-      target_id: existing.id,
-      details: sendNow ? 'Approved for immediate send' : 'Approved for scheduled send',
-    });
+      if (existing.status !== 'draft' && existing.status !== 'pending_approval') {
+        res.status(409).json({
+          error: `Only 'draft' or 'pending_approval' items can be approved (current status: '${existing.status}').`,
+        });
+        return;
+      }
 
-    if (sendNow) {
-      await scheduler.tick(now);
-    }
+      const sendNow = parsed.data.send_now;
+      const targetSchedule = parsed.data.scheduled_for ?? existing.scheduled_for;
 
-    res.json({ item: db.getOutboxItem(existing.id) });
-  });
+      if (!sendNow && !targetSchedule) {
+        res.status(400).json({ error: 'scheduled_for required' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+
+      db.updateOutboxItem(existing.id, {
+        status: 'scheduled',
+        scheduled_for: sendNow ? now : targetSchedule!,
+        approved_by: req.ouranaAuth!.actor,
+        approved_at: now,
+        attempt_count: 0,
+        next_attempt_at: null,
+        error_message: null,
+      });
+
+      db.logAudit({
+        actor: req.ouranaAuth!.actor,
+        action: 'outbox.approve',
+        target_type: 'outbox',
+        target_id: existing.id,
+        details: sendNow
+          ? 'Approved for immediate send'
+          : `Approved for scheduled send (${targetSchedule})`,
+      });
+
+      if (sendNow) {
+        await scheduler.tick(now);
+      }
+
+      res.json({ item: db.getOutboxItem(existing.id) });
+    })
+  );
 
   router.post('/outbox/:id/reject', requireAdmin, (req, res) => {
     const existing = db.getOutboxItem(String(req.params.id));
@@ -360,8 +454,19 @@ export function createApiRouter(deps: {
       res.status(404).json({ error: 'Outbox item not found' });
       return;
     }
+    if (
+      existing.status !== 'draft' &&
+      existing.status !== 'pending_approval' &&
+      existing.status !== 'scheduled'
+    ) {
+      res.status(409).json({
+        error: `Only 'draft', 'pending_approval', or 'scheduled' items can be rejected (current status: '${existing.status}').`,
+      });
+      return;
+    }
     const updated = db.updateOutboxItem(existing.id, {
       status: 'rejected',
+      next_attempt_at: null,
       error_message:
         typeof req.body?.reason === 'string' ? req.body.reason : 'Rejected in approval queue',
     });
@@ -383,10 +488,14 @@ export function createApiRouter(deps: {
     res.json({ ok: true });
   });
 
-  router.post('/scheduler/tick', requireAdmin, async (_req, res) => {
-    const result = await scheduler.tick();
-    res.json({ ok: true, ...result });
-  });
+  router.post(
+    '/scheduler/tick',
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const result = await scheduler.tick();
+      res.json({ ok: true, ...result });
+    })
+  );
 
   // ---------- Scoped AI / MCP Tokens ----------
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { encryptSecret, decryptSecret } from './crypto/secrets.js';
@@ -8,6 +8,20 @@ describe('OuranaMail Core Security, Scheduler & MCP Gateway', () => {
   let instance: AppInstance;
   let server: http.Server;
   let baseUrl: string;
+  let prevMasterKey: string | undefined;
+
+  beforeAll(() => {
+    prevMasterKey = process.env.OURANAMAIL_MASTER_KEY;
+    process.env.OURANAMAIL_MASTER_KEY = 'e'.repeat(64);
+  });
+
+  afterAll(() => {
+    if (prevMasterKey === undefined) {
+      delete process.env.OURANAMAIL_MASTER_KEY;
+    } else {
+      process.env.OURANAMAIL_MASTER_KEY = prevMasterKey;
+    }
+  });
 
   beforeEach(async () => {
     instance = createApp({

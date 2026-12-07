@@ -26,6 +26,24 @@ export class ImapSmtpMailEngine implements MailEngine {
     );
   }
 
+  private createImapClient(account: AccountRecord, password: string): ImapFlow {
+    const client = new ImapFlow({
+      host: account.imap_host,
+      port: account.imap_port,
+      secure: Boolean(account.imap_secure),
+      auth: { user: account.username, pass: password },
+      logger: false,
+    });
+    // Prevent dropped sockets from crashing the Node process with unhandled 'error' events
+    client.on('error', (err) => {
+      console.error(
+        `[OuranaMail IMAP error] (${account.email}):`,
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+    return client;
+  }
+
   public async testConnection(
     account: AccountRecord
   ): Promise<{ imap: string; smtp: string }> {
@@ -38,16 +56,12 @@ export class ImapSmtpMailEngine implements MailEngine {
 
     const password = decryptSecret(account.encrypted_password);
 
-    const imap = new ImapFlow({
-      host: account.imap_host,
-      port: account.imap_port,
-      secure: Boolean(account.imap_secure),
-      auth: { user: account.username, pass: password },
-      logger: false,
-    });
-
-    await imap.connect();
-    await imap.logout();
+    const imap = this.createImapClient(account, password);
+    try {
+      await imap.connect();
+    } finally {
+      await imap.logout().catch(() => {});
+    }
 
     const transport = nodemailer.createTransport({
       host: account.smtp_host,
@@ -55,7 +69,11 @@ export class ImapSmtpMailEngine implements MailEngine {
       secure: Boolean(account.smtp_secure),
       auth: { user: account.username, pass: password },
     });
-    await transport.verify();
+    try {
+      await transport.verify();
+    } finally {
+      transport.close();
+    }
 
     return { imap: 'connected', smtp: 'verified' };
   }
@@ -70,18 +88,13 @@ export class ImapSmtpMailEngine implements MailEngine {
     }
 
     const password = decryptSecret(account.encrypted_password);
-    const client = new ImapFlow({
-      host: account.imap_host,
-      port: account.imap_port,
-      secure: Boolean(account.imap_secure),
-      auth: { user: account.username, pass: password },
-      logger: false,
-    });
+    const client = this.createImapClient(account, password);
 
     let synced = 0;
-    await client.connect();
-    const lock = await client.getMailboxLock('INBOX');
+    let lock: Awaited<ReturnType<ImapFlow['getMailboxLock']>> | null = null;
     try {
+      await client.connect();
+      lock = await client.getMailboxLock('INBOX');
       const mailbox = client.mailbox;
       const total = mailbox ? mailbox.exists : 0;
       if (total > 0) {
@@ -127,8 +140,12 @@ export class ImapSmtpMailEngine implements MailEngine {
         }
       }
     } finally {
-      lock.release();
-      await client.logout();
+      try {
+        lock?.release();
+      } catch {
+        // ignore lock release errors on disconnected sockets
+      }
+      await client.logout().catch(() => {});
     }
 
     this.db.markAccountSynced(account.id);
@@ -157,16 +174,20 @@ export class ImapSmtpMailEngine implements MailEngine {
       ? `"${account.display_name.replace(/"/g, '')}" <${account.email}>`
       : account.email;
 
-    const info = await transport.sendMail({
-      from: fromHeader,
-      to: item.to_addr,
-      cc: item.cc_addr || undefined,
-      bcc: item.bcc_addr || undefined,
-      subject: item.subject,
-      text: item.body_text,
-      html: item.body_html || undefined,
-    });
+    try {
+      const info = await transport.sendMail({
+        from: fromHeader,
+        to: item.to_addr,
+        cc: item.cc_addr || undefined,
+        bcc: item.bcc_addr || undefined,
+        subject: item.subject,
+        text: item.body_text,
+        html: item.body_html || undefined,
+      });
 
-    return { messageId: info.messageId };
+      return { messageId: info.messageId };
+    } finally {
+      transport.close();
+    }
   }
 }

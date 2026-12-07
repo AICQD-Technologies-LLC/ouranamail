@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6 – Fix fresh installs (launcher no longer needs node_modules to start)
+- **Zero-Dependency Launcher (`scripts/*.mjs`):** Removed the top-level `dotenv` import from `scripts/launch-lib.mjs` and replaced it with a lightweight built-in `.env` parser (`parseEnvContent`) using only Node built-ins, fixing `ERR_MODULE_NOT_FOUND` crashes on fresh installs via `install.sh`, `install.ps1`, `start-windows.bat`, `Start-OuranaMail.command`, and `start-linux.sh` before `npm ci` runs.
+- **Fresh-Install Smoke Test & Static Import Guard (`apps/server/src/fresh-install.test.ts`):** Added unit tests for the built-in `.env` parser (including `OURANAMAIL_HOST=` followed by another line), a static guard ensuring every `scripts/*.mjs` file imports only `node:*` built-ins or relative paths, and an end-to-end `git archive HEAD` fresh-install smoke test (`launch.mjs --no-open --no-autostart` -> `/api/health` -> `launch.mjs stop`), documented as a required pre-tag step in `scripts/release.md`.
+
 ## 0.1.5 – Supervisor stop channel, verified supervisor PID, IPC orphan protection & Docker autostart detection
 - **Supervisor-Level Stop Channel (`data/.stop-request`):** Added a 500 ms `.stop-request` polling channel in `scripts/supervisor.mjs` keyed by the supervisor's `nonce`, so `npm run stop` cleanly stops a supervisor even when the HTTP server is down or crash-looping; PID files are never deleted while the supervisor PID is still running.
 - **Verified `supervisor_pid` Before Signaling:** `GET /api/system/instance` now reports `supervisor_pid` live (`process.ppid` only while IPC `process.connected` is true, otherwise `null`). `stopBackgroundProcess` refuses to send OS signals unless both `nonce` and `supervisor_pid` match `data/.ouranamail.pid`.

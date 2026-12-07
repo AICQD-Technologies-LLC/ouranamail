@@ -13,7 +13,7 @@ for arg in "$@"; do
   esac
 done
 
-VERSION="0.1.5"
+VERSION="0.1.6"
 ZIP_URL="https://mail.aicqd.com/download/ouranamail-v${VERSION}.zip"
 CHECKSUMS_URL="https://mail.aicqd.com/download/checksums.txt"
 INSTALL_DIR="${OURANAMAIL_INSTALL_DIR:-$HOME/ouranamail}"

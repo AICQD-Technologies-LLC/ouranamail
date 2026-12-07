@@ -1,14 +1,71 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import dotenv from 'dotenv';
 
 export const BUILD_STAMP_FILENAME = '.ouranamail-build.json';
+
+/**
+ * Lightweight zero-dependency `.env` parser (uses only Node built-ins so the
+ * launcher works on fresh installs before `node_modules` exists).
+ *
+ * - Parses KEY=VALUE lines (optional leading `export `)
+ * - Ignores blank lines and `#` comment lines
+ * - Strips optional matching surrounding single or double quotes
+ * - Trims whitespace; empty value (`KEY=`) yields `""`
+ */
+export function parseEnvContent(text) {
+  const result = {};
+  if (typeof text !== 'string' || !text) return result;
+  const normalized = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = normalized.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    const line = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+
+    const key = line.slice(0, eqIdx).trim();
+    if (!key || !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) continue;
+
+    let value = line.slice(eqIdx + 1).trim();
+    if (value.length === 0) {
+      result[key] = '';
+      continue;
+    }
+
+    const first = value[0];
+    const last = value[value.length - 1];
+    if (value.length >= 2 && first === '"' && last === '"') {
+      value = value
+        .slice(1, -1)
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+    } else if (value.length >= 2 && first === "'" && last === "'") {
+      value = value.slice(1, -1);
+    } else {
+      // Strip inline comment preceded by whitespace on unquoted values
+      const commentMatch = value.match(/\s+#.*$/);
+      if (commentMatch && typeof commentMatch.index === 'number') {
+        value = value.slice(0, commentMatch.index).trim();
+      }
+    }
+
+    result[key] = value;
+  }
+
+  return result;
+}
 
 export function readParsedEnvFile(repoRoot) {
   const envPath = path.join(repoRoot, '.env');
   if (!fs.existsSync(envPath)) return {};
-  return dotenv.parse(fs.readFileSync(envPath, 'utf8'));
+  return parseEnvContent(fs.readFileSync(envPath, 'utf8'));
 }
 
 export function readPortFromEnvFile(repoRoot, env = process.env) {

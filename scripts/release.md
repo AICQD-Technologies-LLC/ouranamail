@@ -6,12 +6,13 @@ Follow these steps when publishing a new release (e.g. `v0.1.3`):
    - Verify `version` matches across `package.json`, `apps/server/package.json`, `apps/web/package.json`, `scripts/install.sh`, and `scripts/install.ps1`.
    - Confirm `CHANGELOG.md` has an entry for the release.
 
-2. **Run full verification (build before test so integration tests see fresh `dist/`):**
+2. **Run full verification (build before test, including the fresh-install smoke test):**
    ```bash
    npm run typecheck
    npm run build
    npm test
    ```
+   - `npm test` runs `apps/server/src/fresh-install.test.ts`, which statically verifies that `scripts/*.mjs` only use Node built-ins (no `node_modules` needed to launch) and executes a real `git archive HEAD` fresh-install smoke test (`launch.mjs` -> `/api/health` -> `launch.mjs stop`). You can also run it standalone with `npm run test:fresh-install` — **this step is required before tagging any release** (commit changes first so `git archive HEAD` tests the exact release tree).
 
 3. **Tag and push the release commit on GitHub:**
    ```bash

@@ -564,7 +564,7 @@ export function App() {
               { id: 'sent', label: 'Sent & History', icon: Send, count: sentItems.length },
               {
                 id: 'tokens',
-                label: 'AI / MCP Plugins',
+                label: 'Settings & AI Plugins',
                 icon: KeyRound,
                 count: tokens.filter((t) => !t.revoked_at).length,
               },

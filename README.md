@@ -24,36 +24,41 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 ### Prerequisites
 - **Node.js `>= 22.13.0`** (recommended: [Node.js 24 LTS](https://nodejs.org/)) — or Docker
 
-### Option 1: One-Line Installer (Downloads & Checks SHA-256)
+### Option 1: One-Line Installer (Downloads, Checks SHA-256 & Enables Auto-Start)
 - **Windows (PowerShell):**
   ```powershell
   irm https://mail.aicqd.com/install.ps1 | iex
+  # Skip auto-start on login:
+  & ([scriptblock]::Create((irm https://mail.aicqd.com/install.ps1))) -NoAutostart
   ```
 - **macOS & Linux (Terminal):**
   ```bash
   curl -fsSL https://mail.aicqd.com/install.sh | bash
+  # Skip auto-start on login:
+  curl -fsSL https://mail.aicqd.com/install.sh | bash -s -- --no-autostart
   ```
 
 The installer checks the zip against `checksums.txt` from the same server; for stronger assurance, compare the hash with the one published in the GitHub release notes.
 
 ### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
-Unzip `ouranamail-v0.1.3.zip` anywhere, then:
+Unzip `ouranamail-v0.1.4.zip` anywhere, then:
 - **Windows:** Double-click **`start-windows.bat`**
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**
 
-The launcher automatically checks Node.js, creates `.env` on first run, installs dependencies, builds the app, starts OuranaMail **in the background** on `http://127.0.0.1:4545`, and opens your browser. **You can safely close the terminal window** — email sync and scheduled sends keep running in the background (logs are saved to `data/ouranamail.log`).
+The launcher automatically checks Node.js, creates `.env` on first run, installs dependencies, builds the app, starts OuranaMail **in the background under a crash-recovery supervisor** on `http://127.0.0.1:4545`, and opens your browser. On first launch, it offers once to start OuranaMail automatically when you log in (`[Y/n]`). **You can safely close the terminal window** — email sync, scheduled sends, and automatic crash restarts keep running in the background (logs rotate automatically at 5 MB, keeping 3 backups in `data/ouranamail.log.1..3`).
 
 ### Background Mode & Auto-Start on Login
-- **Check status:** `npm run status`
-- **Stop background server:** `npm run stop` *(or double-click `stop-windows.bat` on Windows)*
-- **Restart:** `npm run restart`
-- **Run in foreground (live console logs):** `npm run launch:fg` *(or `node scripts/launch.mjs --foreground`)*
-- **Auto-start silently when you log in** *(Windows Startup folder, macOS `launchd`, Linux `systemd --user` — no admin rights needed)*:
-  ```bash
-  npm run service:install     # enable silent background auto-start on login
-  npm run service:uninstall   # disable and remove auto-start
-  ```
+- **Web UI toggle:** Open **Settings & AI Plugins** in the sidebar to enable or disable auto-start in one click.
+- **Windows double-click helpers:** `enable-autostart-windows.bat`, `disable-autostart-windows.bat`, and `stop-windows.bat`.
+- **CLI commands:**
+  - `npm run status` — check live health, supervisor PID, log path, and auto-start status
+  - `npm run stop` — safely stop the background server (verifies instance nonce + graceful shutdown)
+  - `npm run restart` — restart the background supervisor or OS service (`launchctl kickstart` / `systemctl --user restart`)
+  - `npm run launch:fg` — run in foreground with live console logs
+  - `npm run service:install` / `npm run service:uninstall` — enable or disable per-user auto-start on login *(Windows Startup folder, macOS `launchd`, Linux `systemd --user` — no admin rights needed)*
+
+> **Sleep & Always-On Note:** OuranaMail can't send while the computer is asleep or off; due emails go out when it wakes. For 24/7 sending, run it on an always-on machine with Docker.
 
 ### Option 3: Developer Clone from GitHub
 ```bash

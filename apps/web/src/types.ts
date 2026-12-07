@@ -92,3 +92,11 @@ export interface HealthInfo {
   public_url: string;
   admin_auth_required: boolean;
 }
+
+export interface AutostartStatus {
+  installed: boolean;
+  method: string;
+  name: string;
+  artifactPath?: string;
+  platform: string;
+}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Request, Response, NextFunction, RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import {
@@ -9,7 +10,12 @@ import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
-import { getServerVersion } from '../config/env.js';
+import { getRepoRoot, getServerVersion } from '../config/env.js';
+import {
+  AutostartStatus,
+  getAutostartStatusForRepo,
+  setAutostartEnabledForRepo,
+} from '../system/autostart.js';
 import {
   DEFAULT_TIMEZONE,
   isTooFarInPast,
@@ -89,14 +95,37 @@ const CreateTokenSchema = z.object({
     .min(1),
 });
 
+const SetAutostartSchema = z.object({
+  enabled: z.boolean(),
+});
+
+export interface SystemControls {
+  instanceNonce: string;
+  startedAt: string;
+  supervised: boolean;
+  repoRoot: string;
+  onShutdown?: () => void;
+  getAutostartStatus?: () => Promise<AutostartStatus> | AutostartStatus;
+  setAutostartEnabled?: (enabled: boolean) => Promise<AutostartStatus> | AutostartStatus;
+}
+
 export function createApiRouter(deps: {
   db: OuranaMailDB;
   mailEngine: MailEngine;
   scheduler: ScheduleSendWorker;
   adminToken?: string;
   nodeEnv?: string;
+  system?: Partial<SystemControls>;
 }): Router {
   const { db, mailEngine, scheduler, adminToken, nodeEnv } = deps;
+  const instanceNonce =
+    deps.system?.instanceNonce ||
+    (process.env.OURANAMAIL_INSTANCE_NONCE || '').trim() ||
+    crypto.randomBytes(16).toString('hex');
+  const startedAt = deps.system?.startedAt || new Date().toISOString();
+  const supervised =
+    deps.system?.supervised ?? process.env.OURANAMAIL_SUPERVISED === '1';
+  const repoRoot = deps.system?.repoRoot || getRepoRoot();
   const router = Router();
 
   // Public health & capability metadata
@@ -695,6 +724,70 @@ export function createApiRouter(deps: {
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     res.json({ logs: db.listAuditLogs(Number.isFinite(limit) ? limit : 50) });
   });
+
+  // ---------- System & Background Lifecycle (Admin Only) ----------
+
+  router.get('/system/instance', requireAdmin, (_req, res) => {
+    res.json({
+      pid: process.pid,
+      started_at: startedAt,
+      nonce: instanceNonce,
+      version: serverVersion,
+      supervised,
+    });
+  });
+
+  router.post('/system/shutdown', requireAdmin, (req, res) => {
+    db.logAudit({
+      actor: req.ouranaAuth!.actor,
+      action: 'system.shutdown',
+      target_type: 'system',
+      target_id: String(process.pid),
+      details: 'Graceful shutdown requested via API',
+    });
+    res.json({ ok: true, nonce: instanceNonce });
+    if (deps.system?.onShutdown) {
+      setImmediate(() => {
+        deps.system?.onShutdown?.();
+      });
+    }
+  });
+
+  router.get(
+    '/system/autostart',
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const autostart = deps.system?.getAutostartStatus
+        ? await deps.system.getAutostartStatus()
+        : await getAutostartStatusForRepo(repoRoot);
+      res.json({ autostart });
+    })
+  );
+
+  router.post(
+    '/system/autostart',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const parsed = SetAutostartSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.flatten() });
+        return;
+      }
+      const autostart = deps.system?.setAutostartEnabled
+        ? await deps.system.setAutostartEnabled(parsed.data.enabled)
+        : await setAutostartEnabledForRepo(parsed.data.enabled, repoRoot);
+
+      db.logAudit({
+        actor: req.ouranaAuth!.actor,
+        action: parsed.data.enabled ? 'system.autostart.enable' : 'system.autostart.disable',
+        target_type: 'system',
+        target_id: autostart.method,
+        details: `Auto-start ${autostart.installed ? 'enabled' : 'disabled'} (${autostart.method})`,
+      });
+
+      res.json({ ok: true, autostart });
+    })
+  );
 
   // ---------- 1-Click Open-Source Sandbox Seed ----------
 

@@ -1,5 +1,6 @@
 import {
   AuditLogRecord,
+  AutostartStatus,
   HealthInfo,
   MessageRecord,
   OutboxRecord,
@@ -200,6 +201,13 @@ export const api = {
     request<{ ok: boolean }>(`/api/tokens/${id}`, { method: 'DELETE' }),
 
   listAudit: () => request<{ logs: AuditLogRecord[] }>('/api/audit?limit=40'),
+
+  getAutostart: () => request<{ autostart: AutostartStatus }>('/api/system/autostart'),
+  setAutostart: (enabled: boolean) =>
+    request<{ ok: boolean; autostart: AutostartStatus }>('/api/system/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
 
   seedDemo: () => request<{ ok: boolean }>('/api/demo/seed', { method: 'POST' }),
 };

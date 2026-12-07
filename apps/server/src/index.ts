@@ -1,8 +1,9 @@
-import { loadRepoEnv, resolveDbPath } from './config/env.js';
-import { isLoopbackBindHost } from './auth/middleware.js';
-import { getMasterKey, getOrCreateAdminToken } from './crypto/secrets.js';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getRepoRoot, loadRepoEnv, resolveDbPath } from './config/env.js';
+import { isLoopbackBindHost } from './auth/middleware.js';
+import { getMasterKey, getOrCreateAdminToken } from './crypto/secrets.js';
 import { createApp } from './app.js';
 
 // Load <repoRoot>/.env before reading any configuration
@@ -28,11 +29,26 @@ if (!isLoopbackBindHost(host) && !explicitAdminToken) {
 
 getMasterKey();
 const resolvedAdmin = getOrCreateAdminToken();
+const instanceNonce =
+  (process.env.OURANAMAIL_INSTANCE_NONCE || '').trim() ||
+  crypto.randomBytes(16).toString('hex');
+const startedAt = new Date().toISOString();
+
+let shutdownHandler: (signal: string) => void = () => {
+  process.exit(0);
+};
 
 const { app, scheduler } = createApp({
   dbPath: resolveDbPath(),
   adminToken: resolvedAdmin.token,
   webDistPath: path.resolve(__dirname, '../../web/dist'),
+  system: {
+    instanceNonce,
+    startedAt,
+    supervised: process.env.OURANAMAIL_SUPERVISED === '1',
+    repoRoot: getRepoRoot(),
+    onShutdown: () => shutdownHandler('API /api/system/shutdown'),
+  },
 });
 
 scheduler.start();
@@ -76,6 +92,7 @@ function gracefulShutdown(signal: string) {
   });
   setTimeout(() => process.exit(0), 3000).unref();
 }
+shutdownHandler = gracefulShutdown;
 
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

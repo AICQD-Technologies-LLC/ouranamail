@@ -1,6 +1,6 @@
 {
   "name": "ouranamail",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Open-source, self-hostable AI-native email client and universal MCP gateway with server-side Schedule Send and Human-in-the-Loop approval.",
   "license": "MIT",

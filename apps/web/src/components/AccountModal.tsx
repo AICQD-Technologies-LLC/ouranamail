@@ -27,13 +27,14 @@ const PRESETS = [
     smtp_secure: true,
   },
   {
-    name: 'Outlook / Microsoft 365',
+    name: 'Outlook / Microsoft 365 (Not supported – requires OAuth)',
     imap_host: 'outlook.office365.com',
     imap_port: 993,
     imap_secure: true,
     smtp_host: 'smtp.office365.com',
     smtp_port: 587,
     smtp_secure: false,
+    disabled: true,
   },
   {
     name: 'Fastmail',
@@ -117,16 +118,24 @@ export function AccountModal({ onClose, onCreated }: Props) {
 
         <form onSubmit={handleSubmit} className="space-y-4 p-6">
           <div className="flex flex-wrap gap-2">
-            {PRESETS.map((p) => (
-              <button
-                key={p.name}
-                type="button"
-                onClick={() => applyPreset(p)}
-                className="rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500 hover:text-white"
-              >
-                {p.name}
-              </button>
-            ))}
+            {PRESETS.map((p) => {
+              const isDisabled = 'disabled' in p && Boolean(p.disabled);
+              return (
+                <button
+                  key={p.name}
+                  type="button"
+                  disabled={isDisabled}
+                  onClick={() => !isDisabled && applyPreset(p)}
+                  className={
+                    isDisabled
+                      ? 'cursor-not-allowed rounded-lg border border-slate-800 bg-slate-900/50 px-2.5 py-1 text-xs text-slate-500'
+                      : 'rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500 hover:text-white'
+                  }
+                >
+                  {p.name}
+                </button>
+              );
+            })}
           </div>
 
           <div className="grid grid-cols-2 gap-3">

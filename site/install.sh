@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # OuranaMail macOS & Linux One-Line Installer
 # Usage: curl -fsSL https://mail.aicqd.com/install.sh | bash
+# Skip auto-start: curl -fsSL https://mail.aicqd.com/install.sh | bash -s -- --no-autostart
 set -euo pipefail
 
-VERSION="0.1.3"
+NO_AUTOSTART="${OURANAMAIL_NO_AUTOSTART:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --no-autostart)
+      NO_AUTOSTART="1"
+      ;;
+  esac
+done
+
+VERSION="0.1.4"
 ZIP_URL="https://mail.aicqd.com/download/ouranamail-v${VERSION}.zip"
 CHECKSUMS_URL="https://mail.aicqd.com/download/checksums.txt"
 INSTALL_DIR="${OURANAMAIL_INSTALL_DIR:-$HOME/ouranamail}"
@@ -55,14 +65,20 @@ INNER_DIR="$(find "$TMP_DIR/extracted" -mindepth 1 -maxdepth 1 -type d | head -n
 rm -rf "$INSTALL_DIR/apps/server/dist" "$INSTALL_DIR/apps/web/dist" "$INSTALL_DIR/.ouranamail-build.json"
 
 cp -R "$INNER_DIR"/. "$INSTALL_DIR"/
-chmod +x "$INSTALL_DIR/Start-OuranaMail.command" "$INSTALL_DIR/start-linux.sh" "$INSTALL_DIR/scripts/launch.mjs"
+chmod +x "$INSTALL_DIR/Start-OuranaMail.command" "$INSTALL_DIR/start-linux.sh" "$INSTALL_DIR/scripts/launch.mjs" "$INSTALL_DIR/scripts/supervisor.mjs"
 
-echo "[4/4] Starting OuranaMail..."
+cd "$INSTALL_DIR"
+if [ "$NO_AUTOSTART" = "1" ]; then
+  echo "[4/4] Starting OuranaMail in background (auto-start skipped via --no-autostart)..."
+  node scripts/launch.mjs restart
+else
+  echo "[4/4] Enabling background auto-start on login and restarting OuranaMail..."
+  node scripts/launch.mjs service install
+  node scripts/launch.mjs --no-autostart
+fi
+
 if [ "$(uname -s)" = "Darwin" ]; then
   echo "      Next time, double-click: $INSTALL_DIR/Start-OuranaMail.command"
 else
   echo "      Next time, run: $INSTALL_DIR/start-linux.sh"
 fi
-
-cd "$INSTALL_DIR"
-exec node scripts/launch.mjs

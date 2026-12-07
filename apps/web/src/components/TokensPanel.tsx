@@ -1,7 +1,7 @@
-import { useState } from 'react';
-import { KeyRound, Copy, Check, Trash2, ShieldAlert, Terminal } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { KeyRound, Copy, Check, Trash2, ShieldAlert, Terminal, Power } from 'lucide-react';
 import { api } from '../lib/api';
-import { AuditLogRecord, PublicApiToken, TokenScope } from '../types';
+import { AuditLogRecord, AutostartStatus, PublicApiToken, TokenScope } from '../types';
 
 interface Props {
   tokens: PublicApiToken[];
@@ -35,6 +35,42 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
   const [newToken, setNewToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getAutostart()
+      .then((res) => {
+        if (active) setAutostart(res.autostart);
+      })
+      .catch((err) => {
+        if (active) {
+          setAutostartError(err instanceof Error ? err.message : 'Failed to load auto-start status');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggleAutostart = async () => {
+    if (!autostart || autostartBusy) return;
+    setAutostartBusy(true);
+    setAutostartError(null);
+    try {
+      const res = await api.setAutostart(!autostart.installed);
+      setAutostart(res.autostart);
+      onRefresh();
+    } catch (err) {
+      setAutostartError(err instanceof Error ? err.message : 'Failed to update auto-start');
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
 
   const toggleScope = (scope: TokenScope) => {
     setSelectedScopes((prev) =>
@@ -81,11 +117,65 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
     <div className="h-full overflow-y-auto p-6">
       <div className="mx-auto max-w-4xl space-y-6">
         <div>
-          <h1 className="text-xl font-semibold text-white">AI Plug-In Hub (Universal MCP Gateway)</h1>
+          <h1 className="text-xl font-semibold text-white">Settings &amp; AI Plug-In Hub (Universal MCP Gateway)</h1>
           <p className="mt-1 text-sm text-slate-400">
-            Generate scoped Bearer tokens to plug OuranaMail into Antigravity, Claude, Cursor,
-            ChatGPT, or any MCP-compatible agent. Leave <code className="text-amber-300">mail.send</code>{' '}
-            unchecked to keep all AI emails inside your Human-in-the-Loop Approval Queue.
+            Manage background auto-start and generate scoped Bearer tokens to plug OuranaMail into
+            Antigravity, Claude, Cursor, or any MCP-compatible agent. Leave{' '}
+            <code className="text-amber-300">mail.send</code> unchecked to keep all AI emails inside
+            your Human-in-the-Loop Approval Queue.
+          </p>
+        </div>
+
+        {/* Background & Auto-Start Settings */}
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Power className="h-4 w-4 text-emerald-400" />
+                Start Automatically at Login
+                {autostart && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      autostart.installed
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {autostart.installed ? 'Enabled' : 'Disabled'}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">
+                Keeps OuranaMail running silently in the background with crash recovery so closing
+                your browser or terminal won&apos;t interrupt email sync or scheduled sends.
+                {autostart?.method ? ` (${autostart.method})` : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!autostart || autostartBusy}
+              onClick={handleToggleAutostart}
+              className={`shrink-0 rounded-lg px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                autostart?.installed
+                  ? 'border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                  : 'bg-emerald-600 text-white hover:bg-emerald-500'
+              }`}
+            >
+              {autostartBusy
+                ? 'Updating...'
+                : autostart?.installed
+                ? 'Disable Auto-Start'
+                : 'Enable Auto-Start'}
+            </button>
+          </div>
+          {autostartError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {autostartError}
+            </div>
+          )}
+          <p className="text-[11px] text-slate-500">
+            Note: OuranaMail can&apos;t send while your computer is asleep or off; due emails go out
+            when it wakes. For 24/7 sending, run it on an always-on machine with Docker.
           </p>
         </div>
 

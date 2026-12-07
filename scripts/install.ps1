@@ -1,8 +1,17 @@
 # OuranaMail Windows One-Line Installer
 # Usage: irm https://mail.aicqd.com/install.ps1 | iex
+# Skip auto-start: & ([scriptblock]::Create((irm https://mail.aicqd.com/install.ps1))) -NoAutostart
+param(
+  [switch]$NoAutostart
+)
+
 $ErrorActionPreference = 'Stop'
 
-$Version = '0.1.3'
+if ($env:OURANAMAIL_NO_AUTOSTART -eq '1') {
+  $NoAutostart = $true
+}
+
+$Version = '0.1.4'
 $ZipUrl = "https://mail.aicqd.com/download/ouranamail-v$Version.zip"
 $ChecksumsUrl = 'https://mail.aicqd.com/download/checksums.txt'
 $InstallDir = Join-Path $HOME 'ouranamail'
@@ -48,10 +57,16 @@ try {
 
   Copy-Item -Path (Join-Path $InnerDir.FullName '*') -Destination $InstallDir -Recurse -Force
 
-  Write-Host "[4/4] Starting OuranaMail..." -ForegroundColor Green
-  Write-Host "      Next time, simply double-click: $InstallDir\start-windows.bat" -ForegroundColor Cyan
   Set-Location $InstallDir
-  & node scripts\launch.mjs
+  if ($NoAutostart) {
+    Write-Host "[4/4] Starting OuranaMail in background (auto-start skipped via -NoAutostart)..." -ForegroundColor Green
+    & node scripts\launch.mjs restart
+  } else {
+    Write-Host "[4/4] Enabling silent auto-start on login and starting OuranaMail..." -ForegroundColor Green
+    & node scripts\launch.mjs service install
+    & node scripts\launch.mjs --no-autostart
+  }
+  Write-Host "      Next time, simply double-click: $InstallDir\start-windows.bat" -ForegroundColor Cyan
 } finally {
   Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
 }

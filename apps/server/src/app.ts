@@ -8,7 +8,7 @@ import { resolveDbPath } from './config/env.js';
 import { OuranaMailDB } from './db/database.js';
 import { ImapSmtpMailEngine, MailEngine } from './mail/engine.js';
 import { createOuranaMailMcpServer } from './mcp/server.js';
-import { createApiRouter } from './routes/api.js';
+import { createApiRouter, SystemControls } from './routes/api.js';
 import { ScheduleSendWorker } from './scheduler/worker.js';
 
 export interface AppInstance {
@@ -51,6 +51,7 @@ export function createApp(options?: {
   publicUrl?: string;
   schedulerIntervalMs?: number;
   webDistPath?: string;
+  system?: Partial<SystemControls>;
 }): AppInstance {
   const dbPath = resolveDbPath(options?.dbPath);
   const db = new OuranaMailDB(dbPath);
@@ -148,6 +149,7 @@ export function createApp(options?: {
       scheduler,
       adminToken: options?.adminToken,
       nodeEnv: options?.nodeEnv,
+      system: options?.system,
     })
   );
 

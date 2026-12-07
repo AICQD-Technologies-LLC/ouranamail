@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   decideLaunchActions,
@@ -12,20 +13,25 @@ import {
   writeBuildStamp,
 } from './launch-lib.mjs';
 import {
+  generateInstanceNonce,
   getLogFilePath,
   getOsServiceStatus,
   installOsService,
+  isAutostartDeclined,
   isProcessRunning,
+  markAutostartDeclined,
   parseLauncherArgs,
   readPidFile,
   removePidFile,
+  restartOsService,
   stopBackgroundProcess,
+  stopOsService,
   uninstallOsService,
-  writePidFile,
 } from './service-lib.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const supervisorScript = path.join(__dirname, 'supervisor.mjs');
 const isWin = process.platform === 'win32';
 const npmCmd = isWin ? 'npm.cmd' : 'npm';
 const cli = parseLauncherArgs(process.argv.slice(2));
@@ -44,7 +50,6 @@ function checkNodeVersion() {
 function runNpmSync(npmArgs, label) {
   console.log(`[OuranaMail] ${label}...`);
   if (isWin) {
-    // Invoke cmd.exe explicitly without shell:true to avoid Node DEP0190 warnings
     return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', npmCmd, ...npmArgs], {
       cwd: repoRoot,
       stdio: 'inherit',
@@ -115,6 +120,24 @@ function openBrowser(url) {
   }
 }
 
+function promptYesNo(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+    rl.question(question, (answer) => {
+      rl.close();
+      const trimmed = answer.trim().toLowerCase();
+      if (trimmed === '' || trimmed === 'y' || trimmed === 'yes') {
+        resolve(true);
+      } else {
+        resolve(false);
+      }
+    });
+  });
+}
+
 function getAppEndpoint() {
   const port = readPortFromEnvFile(repoRoot);
   const bindHost = readHostFromEnvFile(repoRoot);
@@ -163,7 +186,7 @@ async function handleStatus() {
 
   if (health.ok) {
     const version = health.data?.version ? `v${health.data.version}` : '';
-    const pidLabel = pidAlive ? `PID ${pidRecord.pid}` : 'external/manual process';
+    const pidLabel = pidAlive ? `supervisor PID ${pidRecord.pid}` : 'external/manual process';
     console.log(`[OuranaMail] Status: RUNNING ${version} at ${appUrl} (${pidLabel})`);
   } else {
     console.log(`[OuranaMail] Status: STOPPED (${appUrl} not reachable)`);
@@ -176,35 +199,148 @@ async function handleStatus() {
 
 async function handleStop() {
   const { appUrl } = getAppEndpoint();
-  const res = await stopBackgroundProcess(repoRoot);
+  const svc = getOsServiceStatus(repoRoot);
+
+  // On Linux systemd, stop the service unit cleanly so systemd does not restart it
+  if (process.platform === 'linux' && svc.installed) {
+    const svcRes = stopOsService('linux');
+    if (svcRes.ok) {
+      await stopBackgroundProcess(repoRoot, { appUrl });
+      console.log('[OuranaMail] Stopped systemd user service (ouranamail.service).');
+      return;
+    }
+  }
+
+  const res = await stopBackgroundProcess(repoRoot, { appUrl });
   if (res.stopped) {
-    console.log(`[OuranaMail] Stopped background server (PID ${res.pid}).`);
+    const how = res.graceful ? 'gracefully' : res.forced ? 'forcibly' : 'via signal';
+    console.log(`[OuranaMail] Stopped background server ${how} (PID ${res.pid}).`);
     return;
   }
+
+  // On macOS launchd, if still running under launchctl, ask launchd to stop it
+  if (process.platform === 'darwin' && svc.installed) {
+    const svcRes = stopOsService('darwin');
+    if (svcRes.ok) {
+      console.log('[OuranaMail] Stopped macOS LaunchAgent (com.aicqd.ouranamail).');
+      return;
+    }
+  }
+
   const health = await probeHealth(`${appUrl}/api/health`);
   if (health.ok) {
     console.log(
-      `[OuranaMail] No managed PID file found, but an OuranaMail server is still responding at ${appUrl} (likely started manually in another terminal).`
+      `[OuranaMail] Could not verify instance nonce for the server responding at ${appUrl} (reason: ${res.reason}). Stop it manually in its terminal if started outside the launcher.`
     );
     return;
   }
   console.log('[OuranaMail] Server is not running.');
 }
 
-async function startServer({ foreground, noOpen }) {
+async function handleRestart({ noOpen }) {
+  ensurePrepared();
+  const { appUrl } = getAppEndpoint();
+  const svc = getOsServiceStatus(repoRoot);
+
+  if ((process.platform === 'darwin' || process.platform === 'linux') && svc.installed) {
+    const res = restartOsService(process.platform);
+    if (res.ok) {
+      console.log(`[OuranaMail] Restarted OS service via: ${res.command}`);
+      const ready = await waitForServer(appUrl);
+      if (ready && !noOpen) {
+        const token = readAdminTokenForBrowser(repoRoot);
+        const launchUrl = token ? `${appUrl}/#token=${encodeURIComponent(token)}` : appUrl;
+        openBrowser(launchUrl);
+      }
+      return;
+    }
+  }
+
+  await handleStop();
+  await startServer({ foreground: false, supervised: false, noOpen, noAutostart: true });
+}
+
+async function maybePromptForAutostart(noAutostart) {
+  if (noAutostart) return;
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return;
+  if (isAutostartDeclined(repoRoot)) return;
+  const svc = getOsServiceStatus(repoRoot);
+  if (svc.installed) return;
+
+  console.log('');
+  const accepted = await promptYesNo(
+    'Start OuranaMail automatically when you log in? [Y/n] '
+  );
+  if (!accepted) {
+    markAutostartDeclined(repoRoot);
+    console.log('[OuranaMail] Auto-start skipped. You can enable it later in Settings or via enable-autostart-windows.bat / npm run service:install.');
+    return;
+  }
+
+  // On macOS/Linux, hand off to launchd/systemd; on Windows, write the Startup VBS (supervisor is already running)
+  const isUnixService = process.platform === 'darwin' || process.platform === 'linux';
+  if (isUnixService) {
+    await stopBackgroundProcess(repoRoot);
+  }
+  const installRes = installOsService(repoRoot, process.platform, process.execPath, {
+    loadImmediately: isUnixService,
+  });
+  if (installRes.ok) {
+    console.log(`[OuranaMail] Auto-start enabled (${installRes.method}: ${installRes.name}).`);
+  } else {
+    console.warn(`[OuranaMail] Could not enable auto-start automatically: ${installRes.error || 'unknown error'}`);
+  }
+}
+
+async function startServer({ foreground, supervised, noOpen, noAutostart }) {
   const plan = ensurePrepared();
-  const { port, bindHost, appUrl } = getAppEndpoint();
+  const { appUrl } = getAppEndpoint();
   const serverDist = path.join(repoRoot, 'apps', 'server', 'dist', 'index.js');
+
+  // --supervised: used by macOS launchd / Linux systemd so the OS manager supervises our supervisor in foreground
+  if (supervised) {
+    const nonce = generateInstanceNonce();
+    const child = spawn(process.execPath, [supervisorScript], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        OURANAMAIL_REPO_ROOT: repoRoot,
+        OURANAMAIL_INSTANCE_NONCE: nonce,
+      },
+    });
+    const forwardStop = () => {
+      if (!child.killed) child.kill('SIGTERM');
+    };
+    process.on('SIGINT', forwardStop);
+    process.on('SIGTERM', forwardStop);
+    child.on('exit', (code) => process.exit(code ?? 0));
+    return;
+  }
 
   const existingHealth = await probeHealth(`${appUrl}/api/health`);
   if (existingHealth.ok) {
     if (plan.needsInstall || plan.needsBuild) {
-      const stopRes = await stopBackgroundProcess(repoRoot);
+      const svc = getOsServiceStatus(repoRoot);
+      if ((process.platform === 'darwin' || process.platform === 'linux') && svc.installed) {
+        const res = restartOsService(process.platform);
+        if (res.ok) {
+          console.log(`[OuranaMail] Restarted upgraded service via: ${res.command}`);
+          await waitForServer(appUrl);
+          if (!noOpen) {
+            const token = readAdminTokenForBrowser(repoRoot);
+            const launchUrl = token ? `${appUrl}/#token=${encodeURIComponent(token)}` : appUrl;
+            openBrowser(launchUrl);
+          }
+          return;
+        }
+      }
+      const stopRes = await stopBackgroundProcess(repoRoot, { appUrl });
       if (stopRes.stopped) {
         console.log(`[OuranaMail] Restarting upgraded server (stopped old PID ${stopRes.pid})...`);
       } else {
         console.warn(
-          `[OuranaMail] An existing server is running at ${appUrl} without a managed PID file. Stop it manually and relaunch to load the new build.`
+          `[OuranaMail] An existing server is running at ${appUrl} (${stopRes.reason}). Stop it manually and relaunch to load the new build.`
         );
         return;
       }
@@ -215,6 +351,7 @@ async function startServer({ foreground, noOpen }) {
         const launchUrl = token ? `${appUrl}/#token=${encodeURIComponent(token)}` : appUrl;
         openBrowser(launchUrl);
       }
+      await maybePromptForAutostart(noAutostart);
       return;
     }
   }
@@ -249,41 +386,29 @@ async function startServer({ foreground, noOpen }) {
     return;
   }
 
-  // Default: detached background daemon so closing this terminal never stops OuranaMail
+  // Default: spawn detached crash-recovery supervisor so closing this terminal never stops OuranaMail
   const logPath = getLogFilePath(repoRoot);
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  const logFd = fs.openSync(logPath, 'a', 0o600);
-  try {
-    fs.chmodSync(logPath, 0o600);
-  } catch {
-    // Windows ignores POSIX chmod
-  }
+  const nonce = generateInstanceNonce();
 
-  console.log(`[OuranaMail] Starting background server at ${appUrl} ...`);
-  const child = spawn(process.execPath, [serverDist], {
+  console.log(`[OuranaMail] Starting background supervisor at ${appUrl} ...`);
+  const supervisor = spawn(process.execPath, [supervisorScript], {
     cwd: repoRoot,
     detached: true,
     windowsHide: true,
-    stdio: ['ignore', logFd, logFd],
+    stdio: 'ignore',
     env: {
       ...process.env,
-      OURANAMAIL_BACKGROUND: '1',
+      OURANAMAIL_REPO_ROOT: repoRoot,
+      OURANAMAIL_INSTANCE_NONCE: nonce,
     },
   });
-  fs.closeSync(logFd);
 
-  if (!child.pid) {
-    console.error('[OuranaMail] Failed to spawn background server process.');
+  if (!supervisor.pid) {
+    console.error('[OuranaMail] Failed to spawn background supervisor process.');
     process.exit(1);
   }
-
-  writePidFile(repoRoot, {
-    pid: child.pid,
-    port,
-    host: bindHost,
-    startedAt: new Date().toISOString(),
-  });
-  child.unref();
+  supervisor.unref();
 
   const ready = await waitForServer(appUrl);
   if (!ready) {
@@ -293,45 +418,62 @@ async function startServer({ foreground, noOpen }) {
 
   const token = readAdminTokenForBrowser(repoRoot);
   const launchUrl = token ? `${appUrl}/#token=${encodeURIComponent(token)}` : appUrl;
-  console.log(`[OuranaMail] Running in the background at ${appUrl} (PID ${child.pid})`);
+  console.log(`[OuranaMail] Running in the background at ${appUrl} (supervisor PID ${supervisor.pid})`);
   console.log(
-    '[OuranaMail] You can safely close this window — email sync & scheduled sends will keep running.'
+    '[OuranaMail] You can safely close this window — email sync, scheduled sends & crash recovery will keep running.'
   );
   console.log(`[OuranaMail] Logs: ${logPath}`);
-  console.log('[OuranaMail] Stop anytime: npm run stop  |  Auto-start on login: npm run service:install');
 
   if (!noOpen) {
     openBrowser(launchUrl);
   }
+
+  await maybePromptForAutostart(noAutostart);
 }
 
 async function handleService(subcommand) {
   if (subcommand === 'install') {
     ensurePrepared();
-    const res = installOsService(repoRoot);
+    const { appUrl } = getAppEndpoint();
+    const isUnixService = process.platform === 'darwin' || process.platform === 'linux';
+
+    // Stop any standalone supervisor before handing off to launchd/systemd on macOS/Linux,
+    // or before restarting with a fresh build on Windows
+    const existing = await probeHealth(`${appUrl}/api/health`);
+    if (existing.ok) {
+      await stopBackgroundProcess(repoRoot, { appUrl });
+    }
+
+    const res = installOsService(repoRoot, process.platform, process.execPath, {
+      loadImmediately: isUnixService,
+    });
     if (!res.ok) {
-      console.error(`[OuranaMail] Failed to install auto-start service (${res.method}): ${res.error || 'unknown error'}`);
+      console.error(
+        `[OuranaMail] Failed to install auto-start service (${res.method}): ${res.error || 'unknown error'}`
+      );
       process.exit(1);
     }
     console.log(`[OuranaMail] Auto-start service installed (${res.method}: ${res.name}).`);
     console.log(`[OuranaMail] Service file: ${res.artifactPath}`);
-    if (res.warning) {
-      console.warn(`[OuranaMail] Note: ${res.warning}`);
-    }
-    // Ensure server is running in the background right now (no browser pop unless desired)
-    const { appUrl } = getAppEndpoint();
-    const health = await probeHealth(`${appUrl}/api/health`);
-    if (!health.ok) {
-      await startServer({ foreground: false, noOpen: true });
+
+    if (isUnixService) {
+      // Restart cleanly in case launchd/systemd was already loaded prior to upgrade
+      restartOsService(process.platform);
+      const ready = await waitForServer(appUrl);
+      if (ready) {
+        console.log(`[OuranaMail] Service is running at ${appUrl}.`);
+      }
     } else {
-      console.log(`[OuranaMail] Background server is already running at ${appUrl}.`);
+      // On Windows, start the detached supervisor now
+      await startServer({ foreground: false, supervised: false, noOpen: true, noAutostart: true });
     }
     return;
   }
 
   if (subcommand === 'uninstall') {
     const res = uninstallOsService(repoRoot);
-    await stopBackgroundProcess(repoRoot);
+    const { appUrl } = getAppEndpoint();
+    await stopBackgroundProcess(repoRoot, { appUrl });
     if (res.removed) {
       console.log(`[OuranaMail] Auto-start service removed (${res.method}).`);
     } else {
@@ -355,14 +497,18 @@ async function main() {
 
   switch (cli.command) {
     case 'start':
-      await startServer({ foreground: cli.foreground, noOpen: cli.noOpen });
+      await startServer({
+        foreground: cli.foreground,
+        supervised: cli.supervised,
+        noOpen: cli.noOpen,
+        noAutostart: cli.noAutostart,
+      });
       break;
     case 'stop':
       await handleStop();
       break;
     case 'restart':
-      await handleStop();
-      await startServer({ foreground: cli.foreground, noOpen: cli.noOpen });
+      await handleRestart({ noOpen: cli.noOpen });
       break;
     case 'status':
       await handleStatus();
@@ -373,7 +519,7 @@ async function main() {
     default:
       console.error(`[OuranaMail] Unknown command: ${cli.command}`);
       console.error(
-        'Usage: node scripts/launch.mjs [start|stop|restart|status|service install|service uninstall|service status] [--foreground] [--no-open]'
+        'Usage: node scripts/launch.mjs [start|stop|restart|status|service install|service uninstall|service status] [--foreground] [--supervised] [--no-open] [--no-autostart]'
       );
       process.exit(1);
   }

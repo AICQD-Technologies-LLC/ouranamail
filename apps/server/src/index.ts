@@ -1,4 +1,5 @@
 import { loadRepoEnv, resolveDbPath } from './config/env.js';
+import { isLoopbackBindHost } from './auth/middleware.js';
 import { getMasterKey } from './crypto/secrets.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,11 +12,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 4545);
 const host = (process.env.OURANAMAIL_HOST || '127.0.0.1').trim();
 const isProd = process.env.NODE_ENV === 'production';
+const adminToken = (process.env.OURANAMAIL_ADMIN_TOKEN || '').trim();
 
-// Production startup gates: refuse open auth or weak/placeholder master key
-if (isProd && !(process.env.OURANAMAIL_ADMIN_TOKEN || '').trim()) {
+// Startup security gates: refuse open auth in production OR on any non-loopback bind host
+if (isProd && !adminToken) {
   throw new Error(
     'OURANAMAIL_ADMIN_TOKEN must be set when NODE_ENV=production. Refusing to start with open authentication.'
+  );
+}
+if (!isLoopbackBindHost(host) && !adminToken) {
+  throw new Error(
+    `OURANAMAIL_ADMIN_TOKEN must be set when OURANAMAIL_HOST ('${host}') is not a loopback address. Refusing to start with open authentication.`
   );
 }
 getMasterKey();

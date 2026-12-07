@@ -5,6 +5,12 @@ import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { TokenScope } from '../types.js';
+import {
+  DEFAULT_TIMEZONE,
+  isTooFarInPast,
+  isValidIanaTimeZone,
+  parseStrictScheduledFor,
+} from '../util/time.js';
 
 function assertScope(auth: AuthContext, scope: TokenScope): void {
   if (!auth.isAdmin && !auth.scopes.includes(scope)) {
@@ -35,7 +41,7 @@ export function createOuranaMailMcpServer(deps: {
 
   const server = new McpServer({
     name: 'ouranamail',
-    version: '0.1.1',
+    version: '0.1.2',
   });
 
   server.tool(
@@ -169,10 +175,13 @@ export function createOuranaMailMcpServer(deps: {
       bcc: z.string().optional().default(''),
       subject: z.string().min(1),
       body_text: z.string().min(1),
-      timezone: z.string().optional().default('America/Chicago'),
+      timezone: z.string().optional().default(DEFAULT_TIMEZONE),
     },
     async (args) => {
       assertScope(auth, 'mail.draft');
+      if (!isValidIanaTimeZone(args.timezone)) {
+        throw new Error(`400 Bad Request: Invalid IANA timezone '${args.timezone}'.`);
+      }
       const account = db.getAccountInternal(args.account_id);
       if (!account) throw new Error(`Account '${args.account_id}' not found.`);
       const item = db.createOutboxItem({
@@ -199,7 +208,7 @@ export function createOuranaMailMcpServer(deps: {
 
   server.tool(
     'ouranamail_schedule_email',
-    'Queue an email for scheduled delivery. By default require_approval=true places it in the Human-in-the-Loop AI Approval Queue until approved.',
+    'Queue an email for scheduled delivery. By default require_approval=true places it in the Human-in-the-Loop AI Approval Queue until approved. scheduled_for must be ISO-8601 with Z or offset; if omitted, interpreted in `timezone`.',
     {
       account_id: z.string().min(1),
       to: z.string().min(3),
@@ -209,8 +218,12 @@ export function createOuranaMailMcpServer(deps: {
       body_text: z.string().min(1),
       scheduled_for: z
         .string()
-        .describe('ISO-8601 timestamp (e.g. 2026-12-07T14:30:00Z)'),
-      timezone: z.string().optional().default('America/Chicago'),
+        .describe('ISO-8601 with Z or offset; if omitted, interpreted in `timezone`'),
+      timezone: z
+        .string()
+        .optional()
+        .default(DEFAULT_TIMEZONE)
+        .describe('Valid IANA timezone (e.g. America/New_York, America/Chicago)'),
       require_approval: z
         .boolean()
         .optional()
@@ -221,12 +234,17 @@ export function createOuranaMailMcpServer(deps: {
     },
     async (args) => {
       assertScope(auth, 'mail.schedule');
+      if (!isValidIanaTimeZone(args.timezone)) {
+        throw new Error(`400 Bad Request: Invalid IANA timezone '${args.timezone}'.`);
+      }
       const account = db.getAccountInternal(args.account_id);
       if (!account) throw new Error(`Account '${args.account_id}' not found.`);
 
-      const parsedDate = new Date(args.scheduled_for);
-      if (Number.isNaN(parsedDate.getTime())) {
-        throw new Error(`Invalid ISO-8601 scheduled_for timestamp: '${args.scheduled_for}'`);
+      const normalizedSchedule = parseStrictScheduledFor(args.scheduled_for, args.timezone);
+      if (isTooFarInPast(normalizedSchedule)) {
+        throw new Error(
+          '400 Bad Request: scheduled_for cannot be more than 5 minutes in the past.'
+        );
       }
 
       let status: 'pending_approval' | 'scheduled' = 'pending_approval';
@@ -246,7 +264,7 @@ export function createOuranaMailMcpServer(deps: {
         subject: args.subject,
         body_text: args.body_text,
         status,
-        scheduled_for: parsedDate.toISOString(),
+        scheduled_for: normalizedSchedule,
         timezone: args.timezone,
         created_by: auth.actor,
         approved_by: approvedBy,
@@ -260,7 +278,7 @@ export function createOuranaMailMcpServer(deps: {
             : 'outbox.scheduled_direct',
         target_type: 'outbox',
         target_id: item.id,
-        details: `To ${args.to} for ${parsedDate.toISOString()} (${args.timezone})`,
+        details: `To ${args.to} for ${normalizedSchedule} (${args.timezone})`,
       });
 
       return textResult({
@@ -304,19 +322,36 @@ export function createOuranaMailMcpServer(deps: {
 
   server.tool(
     'ouranamail_approve_email',
-    'Approve a draft or pending_approval email so the scheduler dispatches it (requires mail.send scope). If send_now is false, scheduled_for must be provided or already set.',
+    'Approve a draft or pending_approval email so the scheduler dispatches it (requires mail.send scope). scheduled_for must be ISO-8601 with Z or offset; if omitted, interpreted in `timezone`.',
     {
       outbox_id: z.string().min(1),
       send_now: z.boolean().optional().default(false),
+      confirm_send_now: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe('Required to confirm immediate dispatch if scheduled_for is already in the past'),
       scheduled_for: z
         .string()
         .optional()
-        .describe('Optional ISO-8601 timestamp (required when send_now is false and item has no scheduled_for)'),
+        .describe('ISO-8601 with Z or offset; if omitted, interpreted in `timezone`'),
+      timezone: z.string().optional(),
+      expected_updated_at: z
+        .string()
+        .optional()
+        .describe('Optimistic concurrency guard: must match the item updated_at if provided'),
     },
     async (args) => {
       assertScope(auth, 'mail.send');
       const existing = db.getOutboxItem(args.outbox_id);
       if (!existing) throw new Error(`Outbox item '${args.outbox_id}' not found.`);
+
+      if (
+        args.expected_updated_at !== undefined &&
+        args.expected_updated_at !== existing.updated_at
+      ) {
+        throw new Error('409 Conflict: Item changed since you opened it');
+      }
 
       if (existing.status !== 'draft' && existing.status !== 'pending_approval') {
         throw new Error(
@@ -324,13 +359,14 @@ export function createOuranaMailMcpServer(deps: {
         );
       }
 
+      const effectiveTz = args.timezone ?? existing.timezone ?? DEFAULT_TIMEZONE;
+      if (!isValidIanaTimeZone(effectiveTz)) {
+        throw new Error(`400 Bad Request: Invalid IANA timezone '${effectiveTz}'.`);
+      }
+
       let normalizedOverride: string | null = null;
       if (args.scheduled_for !== undefined && args.scheduled_for.trim() !== '') {
-        const parsedMs = Date.parse(args.scheduled_for);
-        if (Number.isNaN(parsedMs)) {
-          throw new Error(`400 Bad Request: Invalid scheduled_for '${args.scheduled_for}'.`);
-        }
-        normalizedOverride = new Date(parsedMs).toISOString();
+        normalizedOverride = parseStrictScheduledFor(args.scheduled_for, effectiveTz);
       }
 
       const targetSchedule = normalizedOverride ?? existing.scheduled_for;
@@ -338,10 +374,22 @@ export function createOuranaMailMcpServer(deps: {
         throw new Error('400 Bad Request: scheduled_for required when send_now is false.');
       }
 
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const isPastDue =
+        !args.send_now && targetSchedule !== null && Date.parse(targetSchedule) < nowMs;
+      if (isPastDue && !args.confirm_send_now) {
+        throw new Error(
+          '409 Conflict (SCHEDULE_IN_PAST): Scheduled time has already passed. Pass confirm_send_now=true or pick a new scheduled_for.'
+        );
+      }
+
+      const shouldDispatchNow = args.send_now || (isPastDue && args.confirm_send_now);
+
       const updated = db.updateOutboxItem(args.outbox_id, {
         status: 'scheduled',
-        scheduled_for: args.send_now ? now : targetSchedule!,
+        scheduled_for: shouldDispatchNow ? now : targetSchedule!,
+        timezone: effectiveTz,
         approved_by: auth.actor,
         approved_at: now,
         attempt_count: 0,
@@ -354,13 +402,13 @@ export function createOuranaMailMcpServer(deps: {
         action: 'outbox.approved',
         target_type: 'outbox',
         target_id: args.outbox_id,
-        details: args.send_now
+        details: shouldDispatchNow
           ? 'Approved for immediate send'
           : `Approved for scheduled send (${targetSchedule})`,
       });
 
       let dispatch = null;
-      if (args.send_now) {
+      if (shouldDispatchNow) {
         dispatch = await scheduler.tick(now);
       }
 

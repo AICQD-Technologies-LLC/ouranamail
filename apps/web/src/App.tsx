@@ -21,6 +21,7 @@ import {
   LogOut,
   ImageOff,
   Eye,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   api,
@@ -34,7 +35,7 @@ import {
   formatInTimeZone,
   formatLocalTimePreview,
   nextMorningInZone,
-  zonedWallTimeToUtcIso,
+  zonedWallTimeToUtcIsoWithInfo,
 } from './lib/timezone';
 import {
   AuditLogRecord,
@@ -50,35 +51,85 @@ import { TokensPanel } from './components/TokensPanel';
 
 type NavView = 'inbox' | 'approvals' | 'scheduled' | 'drafts' | 'sent' | 'tokens';
 
+const REMOTE_CSS_URL_REGEX = /url\(\s*['"]?\s*(?:https?:)?\/\/[^)]*\)/gi;
+const REMOTE_URL_REGEX = /^(https?:)?\/\//i;
+const FORBIDDEN_HEAD_TAGS = new Set(['LINK', 'META', 'BASE']);
+
+// Register DOMPurify remote-resource blocking hooks once at module level
+const sanitizeState = {
+  blockRemote: false,
+  blockedCount: 0,
+};
+let domPurifyHooksRegistered = false;
+
+function ensureDomPurifyHooks(): void {
+  if (domPurifyHooksRegistered) return;
+  domPurifyHooksRegistered = true;
+
+  DOMPurify.addHook('uponSanitizeElement', (node) => {
+    if (!sanitizeState.blockRemote) return;
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    const tag = el.tagName.toUpperCase();
+
+    if (FORBIDDEN_HEAD_TAGS.has(tag)) {
+      sanitizeState.blockedCount += 1;
+      return;
+    }
+
+    if (tag === 'STYLE' && el.textContent) {
+      const matches = el.textContent.match(REMOTE_CSS_URL_REGEX);
+      if (matches && matches.length > 0) {
+        sanitizeState.blockedCount += matches.length;
+        el.textContent = el.textContent.replace(REMOTE_CSS_URL_REGEX, 'none');
+      }
+    }
+  });
+
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    if (!sanitizeState.blockRemote) return;
+    const tag = node.tagName.toUpperCase();
+    const attr = data.attrName.toLowerCase();
+    const val = (data.attrValue || '').trim();
+
+    if (
+      (tag === 'IMG' && (attr === 'src' || attr === 'srcset') && REMOTE_URL_REGEX.test(val)) ||
+      (tag === 'SOURCE' && attr === 'srcset' && REMOTE_URL_REGEX.test(val)) ||
+      (tag === 'VIDEO' && attr === 'poster' && REMOTE_URL_REGEX.test(val)) ||
+      (attr === 'background' && REMOTE_URL_REGEX.test(val))
+    ) {
+      sanitizeState.blockedCount += 1;
+      data.keepAttr = false;
+      return;
+    }
+
+    if (attr === 'style' && val) {
+      const matches = val.match(REMOTE_CSS_URL_REGEX);
+      if (matches && matches.length > 0) {
+        sanitizeState.blockedCount += matches.length;
+        data.attrValue = val.replace(REMOTE_CSS_URL_REGEX, 'none');
+      }
+    }
+  });
+}
+
 function sanitizeEmailHtml(
   rawHtml: string,
   allowRemoteImages: boolean
 ): { html: string; blockedCount: number } {
   if (!rawHtml) return { html: '', blockedCount: 0 };
-  let blockedCount = 0;
+  ensureDomPurifyHooks();
 
-  if (!allowRemoteImages) {
-    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
-      const attr = data.attrName.toLowerCase();
-      const val = (data.attrValue || '').trim();
-      const isRemoteUrl = /^(https?:)?\/\//i.test(val);
-      if (
-        (node.tagName === 'IMG' && (attr === 'src' || attr === 'srcset') && isRemoteUrl) ||
-        (attr === 'background' && isRemoteUrl)
-      ) {
-        blockedCount += 1;
-        data.keepAttr = false;
-      }
-    });
-  }
+  sanitizeState.blockRemote = !allowRemoteImages;
+  sanitizeState.blockedCount = 0;
 
   try {
-    const html = DOMPurify.sanitize(rawHtml);
-    return { html, blockedCount };
+    const html = DOMPurify.sanitize(rawHtml, {
+      FORBID_TAGS: ['link', 'meta', 'base'],
+    });
+    return { html, blockedCount: sanitizeState.blockedCount };
   } finally {
-    if (!allowRemoteImages) {
-      DOMPurify.removeHook('uponSanitizeAttribute');
-    }
+    sanitizeState.blockRemote = false;
   }
 }
 
@@ -103,10 +154,16 @@ export function App() {
   const [selectedOutboxId, setSelectedOutboxId] = useState<string | null>(null);
   const [loadRemoteImages, setLoadRemoteImages] = useState(false);
 
-  // Editable state for outbox detail & draft schedule picker
+  // Editable state for ALL outbox fields (To, CC, BCC, Subject, Body)
+  const [editTo, setEditTo] = useState('');
+  const [editCc, setEditCc] = useState('');
+  const [editBcc, setEditBcc] = useState('');
   const [editSubject, setEditSubject] = useState('');
   const [editBody, setEditBody] = useState('');
+
+  // Schedule picker for unscheduled drafts OR past-due confirmation
   const [showApproveScheduler, setShowApproveScheduler] = useState(false);
+  const [pastDuePrompt, setPastDuePrompt] = useState(false);
   const [approveTimezone, setApproveTimezone] = useState('America/Chicago');
   const [approveLocalTime, setApproveLocalTime] = useState(() =>
     nextMorningInZone('America/Chicago', 8, 30)
@@ -125,7 +182,7 @@ export function App() {
 
   const flash = (msg: string) => {
     setBanner(msg);
-    setTimeout(() => setBanner(null), 3500);
+    setTimeout(() => setBanner(null), 4000);
   };
 
   const handleAuthError = (err: unknown): boolean => {
@@ -250,6 +307,8 @@ export function App() {
       (i) =>
         i.subject.toLowerCase().includes(q) ||
         i.to_addr.toLowerCase().includes(q) ||
+        i.cc_addr.toLowerCase().includes(q) ||
+        i.bcc_addr.toLowerCase().includes(q) ||
         i.body_text.toLowerCase().includes(q)
     );
   }, [view, pendingApprovals, scheduledItems, draftItems, sentItems, search]);
@@ -270,23 +329,76 @@ export function App() {
 
   useEffect(() => {
     if (selectedOutbox) {
+      setEditTo(selectedOutbox.to_addr);
+      setEditCc(selectedOutbox.cc_addr || '');
+      setEditBcc(selectedOutbox.bcc_addr || '');
       setEditSubject(selectedOutbox.subject);
       setEditBody(selectedOutbox.body_text);
       setShowApproveScheduler(false);
+      setPastDuePrompt(false);
       const tz = selectedOutbox.timezone || 'America/Chicago';
       setApproveTimezone(tz);
       setApproveLocalTime(nextMorningInZone(tz, 8, 30));
     }
-  }, [selectedOutbox?.id]);
+  }, [selectedOutbox?.id, selectedOutbox?.updated_at]);
 
   const approvePreview = useMemo(() => {
     try {
-      const utcIso = zonedWallTimeToUtcIso(approveLocalTime, approveTimezone);
-      return { utcIso, localPreview: formatLocalTimePreview(utcIso) };
+      const { utcIso, dstGapWarning } = zonedWallTimeToUtcIsoWithInfo(
+        approveLocalTime,
+        approveTimezone
+      );
+      return { utcIso, dstGapWarning, localPreview: formatLocalTimePreview(utcIso) };
     } catch {
       return null;
     }
   }, [approveLocalTime, approveTimezone]);
+
+  // Save ALL visible fields (To, CC, BCC, Subject, Body) before approving with optimistic concurrency
+  const saveAndApprove = async (
+    item: OutboxRecord,
+    opts: {
+      send_now?: boolean;
+      confirm_send_now?: boolean;
+      scheduled_for?: string;
+      timezone?: string;
+    }
+  ) => {
+    try {
+      const savedRes = await api.updateOutbox(item.id, {
+        to_addr: editTo,
+        cc_addr: editCc,
+        bcc_addr: editBcc,
+        subject: editSubject,
+        body_text: editBody,
+        ...(opts.timezone ? { timezone: opts.timezone } : {}),
+      });
+      await api.approveOutbox(item.id, {
+        ...opts,
+        expected_updated_at: savedRes.item.updated_at,
+      });
+      setShowApproveScheduler(false);
+      setPastDuePrompt(false);
+      flash(
+        opts.send_now || opts.confirm_send_now
+          ? 'Approved & dispatched immediately!'
+          : 'Approved & queued for scheduled delivery!'
+      );
+      await refreshAll();
+    } catch (err) {
+      if (handleAuthError(err)) return;
+      if (err instanceof ApiError && err.status === 409 && err.code === 'SCHEDULE_IN_PAST') {
+        setPastDuePrompt(true);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409 && err.code === 'ITEM_CHANGED') {
+        flash('Item changed since you opened it — refreshed latest version.');
+        await refreshAll();
+        return;
+      }
+      flash(err instanceof Error ? err.message : 'Approval failed');
+    }
+  };
 
   const handleSync = async () => {
     const target = selectedAccountId || accounts[0]?.id;
@@ -648,21 +760,28 @@ export function App() {
                         <span className="truncate text-xs font-medium text-white">
                           To: {item.to_addr}
                         </span>
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            item.status === 'pending_approval'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : item.status === 'scheduled'
-                              ? 'bg-indigo-500/20 text-indigo-300'
-                              : item.status === 'sent'
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : item.status === 'failed' || item.status === 'rejected'
-                              ? 'bg-rose-500/20 text-rose-300'
-                              : 'bg-slate-800 text-slate-300'
-                          }`}
-                        >
-                          {item.status.replace('_', ' ')}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {item.bcc_addr && item.bcc_addr.trim() !== '' && (
+                            <span className="rounded-full bg-amber-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300">
+                              BCC
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                              item.status === 'pending_approval'
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : item.status === 'scheduled'
+                                ? 'bg-indigo-500/20 text-indigo-300'
+                                : item.status === 'sent'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : item.status === 'failed' || item.status === 'rejected'
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-slate-800 text-slate-300'
+                            }`}
+                          >
+                            {item.status.replace('_', ' ')}
+                          </span>
+                        </div>
                       </div>
                       <div className="mt-1 truncate text-xs text-slate-300">{item.subject}</div>
                       <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
@@ -693,6 +812,11 @@ export function App() {
                         <div>
                           <span className="text-slate-500">To:</span> {selectedMessage.to_addr}
                         </div>
+                        {selectedMessage.cc_addr && (
+                          <div>
+                            <span className="text-slate-500">Cc:</span> {selectedMessage.cc_addr}
+                          </div>
+                        )}
                         <div>
                           <span className="text-slate-500">Received:</span>{' '}
                           {formatInTimeZone(selectedMessage.received_at)}
@@ -719,7 +843,7 @@ export function App() {
                     <div className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
                       <span className="inline-flex items-center gap-2">
                         <ImageOff className="h-4 w-4 text-amber-400" />
-                        Blocked {sanitizedEmail.blockedCount} remote image(s) to prevent tracking
+                        Blocked {sanitizedEmail.blockedCount} remote resource(s) to prevent tracking
                         pixels.
                       </span>
                       <button
@@ -762,9 +886,6 @@ export function App() {
                             : 'Not scheduled yet'}
                         </span>
                       </div>
-                      <div className="mt-2 text-xs text-slate-400">
-                        To: <span className="text-white">{selectedOutbox.to_addr}</span>
-                      </div>
                     </div>
 
                     <div className="flex flex-wrap gap-2">
@@ -772,32 +893,20 @@ export function App() {
                         selectedOutbox.status === 'draft') && (
                         <>
                           <button
-                            onClick={async () => {
+                            onClick={() => {
                               if (!selectedOutbox.scheduled_for) {
                                 setShowApproveScheduler(true);
                                 return;
                               }
-                              await api.updateOutbox(selectedOutbox.id, {
-                                subject: editSubject,
-                                body_text: editBody,
-                              });
-                              await api.approveOutbox(selectedOutbox.id, { send_now: false });
-                              flash('Approved & queued for scheduled delivery!');
-                              await refreshAll();
+                              void saveAndApprove(selectedOutbox, { send_now: false });
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" /> Approve & Schedule
                           </button>
                           <button
-                            onClick={async () => {
-                              await api.updateOutbox(selectedOutbox.id, {
-                                subject: editSubject,
-                                body_text: editBody,
-                              });
-                              await api.approveOutbox(selectedOutbox.id, { send_now: true });
-                              flash('Approved & dispatched immediately!');
-                              await refreshAll();
+                            onClick={() => {
+                              void saveAndApprove(selectedOutbox, { send_now: true });
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
                           >
@@ -840,11 +949,20 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Inline schedule picker when approving a draft that has no scheduled_for */}
-                  {showApproveScheduler && (
-                    <div className="space-y-3 rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-4">
-                      <div className="text-xs font-semibold text-indigo-200">
-                        Choose a delivery time to approve & schedule this draft:
+                  {/* Past-due confirmation dialog OR draft schedule picker */}
+                  {(showApproveScheduler || pastDuePrompt) && (
+                    <div
+                      className={`space-y-3 rounded-xl border p-4 ${
+                        pastDuePrompt
+                          ? 'border-amber-500/50 bg-amber-500/10'
+                          : 'border-indigo-500/40 bg-indigo-500/10'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                        {pastDuePrompt && <AlertTriangle className="h-4 w-4 text-amber-400" />}
+                        {pastDuePrompt
+                          ? 'This time has passed. Send now or pick a new time?'
+                          : 'Choose a delivery time to approve & schedule this draft:'}
                       </div>
                       <div className="flex flex-wrap gap-2">
                         {(['America/New_York', 'America/Chicago', 'America/Los_Angeles'] as const).map(
@@ -856,7 +974,7 @@ export function App() {
                                 setApproveTimezone(tz);
                                 setApproveLocalTime(nextMorningInZone(tz, 8, 30));
                               }}
-                              className="rounded-md border border-indigo-500/40 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-400"
+                              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-400"
                             >
                               Tomorrow 8:30 AM{' '}
                               {tz === 'America/New_York'
@@ -888,38 +1006,56 @@ export function App() {
                         </select>
                       </div>
                       {approvePreview && (
-                        <p className="text-xs text-indigo-200">
-                          Will send at{' '}
-                          <span className="font-semibold">{approvePreview.localPreview}</span> your
-                          local time
-                        </p>
+                        <div className="space-y-1">
+                          <p className="text-xs text-indigo-200">
+                            Will send at{' '}
+                            <span className="font-semibold">{approvePreview.localPreview}</span>{' '}
+                            your local time
+                          </p>
+                          {approvePreview.dstGapWarning && (
+                            <p className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs text-amber-200">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                              {approvePreview.dstGapWarning}
+                            </p>
+                          )}
+                        </div>
                       )}
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
+                        {pastDuePrompt && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void saveAndApprove(selectedOutbox, {
+                                send_now: false,
+                                confirm_send_now: true,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                          >
+                            <Send className="h-3.5 w-3.5" /> Send Now
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={!approvePreview}
-                          onClick={async () => {
+                          onClick={() => {
                             if (!approvePreview) return;
-                            await api.updateOutbox(selectedOutbox.id, {
-                              subject: editSubject,
-                              body_text: editBody,
-                              timezone: approveTimezone,
-                            });
-                            await api.approveOutbox(selectedOutbox.id, {
+                            void saveAndApprove(selectedOutbox, {
                               send_now: false,
                               scheduled_for: approvePreview.utcIso,
+                              timezone: approveTimezone,
                             });
-                            setShowApproveScheduler(false);
-                            flash('Draft approved & scheduled!');
-                            await refreshAll();
                           }}
                           className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
                         >
-                          Confirm Schedule
+                          {pastDuePrompt ? 'Schedule New Time' : 'Confirm Schedule'}
                         </button>
                         <button
                           type="button"
-                          onClick={() => setShowApproveScheduler(false)}
+                          onClick={() => {
+                            setShowApproveScheduler(false);
+                            setPastDuePrompt(false);
+                          }}
                           className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
                         >
                           Cancel
@@ -941,12 +1077,70 @@ export function App() {
                     </div>
                   )}
 
+                  {/* All Recipients (To, CC, BCC) + Subject + Body */}
                   <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="sm:col-span-2">
+                        <label className="mb-1 block text-xs text-slate-400">To</label>
+                        <input
+                          value={editTo}
+                          disabled={
+                            selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'
+                          }
+                          onChange={(e) => setEditTo(e.target.value)}
+                          className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-indigo-500 disabled:opacity-60"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-slate-400">CC</label>
+                        <input
+                          value={editCc}
+                          disabled={
+                            selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'
+                          }
+                          onChange={(e) => setEditCc(e.target.value)}
+                          placeholder="(none)"
+                          className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-sm text-white outline-none focus:border-indigo-500 disabled:opacity-60"
+                        />
+                      </div>
+                      <div>
+                        <div className="mb-1 flex items-center justify-between">
+                          <label
+                            className={`text-xs font-medium ${
+                              editBcc.trim() ? 'text-amber-300' : 'text-slate-400'
+                            }`}
+                          >
+                            BCC
+                          </label>
+                          {editBcc.trim() && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-300">
+                              <AlertTriangle className="h-3 w-3" /> Hidden BCC Present
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          value={editBcc}
+                          disabled={
+                            selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'
+                          }
+                          onChange={(e) => setEditBcc(e.target.value)}
+                          placeholder="(none)"
+                          className={`w-full rounded-xl border px-3.5 py-2 text-sm outline-none disabled:opacity-60 ${
+                            editBcc.trim()
+                              ? 'border-amber-500/70 bg-amber-500/15 text-amber-100 focus:border-amber-400'
+                              : 'border-slate-800 bg-slate-900 text-white focus:border-indigo-500'
+                          }`}
+                        />
+                      </div>
+                    </div>
+
                     <div>
                       <label className="mb-1 block text-xs text-slate-400">Subject</label>
                       <input
                         value={editSubject}
-                        disabled={selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'}
+                        disabled={
+                          selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'
+                        }
                         onChange={(e) => setEditSubject(e.target.value)}
                         className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-indigo-500 disabled:opacity-60"
                       />
@@ -954,9 +1148,11 @@ export function App() {
                     <div>
                       <label className="mb-1 block text-xs text-slate-400">Body</label>
                       <textarea
-                        rows={12}
+                        rows={11}
                         value={editBody}
-                        disabled={selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'}
+                        disabled={
+                          selectedOutbox.status === 'sent' || selectedOutbox.status === 'sending'
+                        }
                         onChange={(e) => setEditBody(e.target.value)}
                         className="w-full rounded-xl border border-slate-800 bg-slate-900 p-4 text-sm leading-relaxed text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
                       />
@@ -965,6 +1161,9 @@ export function App() {
                       <button
                         onClick={async () => {
                           await api.updateOutbox(selectedOutbox.id, {
+                            to_addr: editTo,
+                            cc_addr: editCc,
+                            bcc_addr: editBcc,
                             subject: editSubject,
                             body_text: editBody,
                           });

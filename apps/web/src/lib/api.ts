@@ -12,11 +12,13 @@ const ADMIN_TOKEN_KEY = 'ouranamail_admin_token';
 
 export class ApiError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -66,7 +68,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      typeof data.code === 'string' ? data.code : undefined
+    );
   }
   return data as T;
 }
@@ -141,6 +147,7 @@ export const api = {
     payload: Partial<{
       to_addr: string;
       cc_addr: string;
+      bcc_addr: string;
       subject: string;
       body_text: string;
       scheduled_for: string | null;
@@ -151,7 +158,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  approveOutbox: (id: string, opts?: { send_now?: boolean; scheduled_for?: string }) =>
+  approveOutbox: (
+    id: string,
+    opts?: {
+      send_now?: boolean;
+      confirm_send_now?: boolean;
+      scheduled_for?: string;
+      timezone?: string;
+      expected_updated_at?: string;
+    }
+  ) =>
     request<{ item: OutboxRecord }>(`/api/outbox/${id}/approve`, {
       method: 'POST',
       body: JSON.stringify(opts ?? {}),

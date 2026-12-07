@@ -7,41 +7,68 @@ const RETRY_BACKOFF_MS = [
   15 * 60_000,  // Attempt 3 -> 15 minutes
 ] as const;
 
-const TRANSIENT_ERROR_CODES = new Set([
-  'ECONNECTION',
+const PRE_TRANSMISSION_COMMANDS = new Set([
+  'CONN',
+  'EHLO',
+  'HELO',
+  'STARTTLS',
+  'AUTH PLAIN',
+  'AUTH LOGIN',
+]);
+
+const SOCKET_UNCERTAIN_CODES = new Set([
   'ETIMEDOUT',
   'ECONNRESET',
   'ESOCKET',
-  'EAI_AGAIN',
-  'ENOTFOUND',
   'EPIPE',
-  'EHOSTUNREACH',
-  'ENETUNREACH',
 ]);
 
+export const DELIVERY_STATUS_UNKNOWN_MESSAGE =
+  'Delivery status unknown; check Sent folder before re-sending';
+
+/**
+ * Only retry errors that are provably transient BEFORE message transmission:
+ * (a) explicit SMTP 4xx responseCode, OR
+ * (b) nodemailer failure on a pre-DATA command (CONN, EHLO, HELO, STARTTLS, AUTH PLAIN/LOGIN)
+ *     when no 5xx responseCode was returned.
+ * Never inspects free-text err.message.
+ */
 export function isTransientSmtpError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const e = err as {
-    code?: unknown;
-    responseCode?: unknown;
-    message?: unknown;
-  };
-  if (typeof e.code === 'string' && TRANSIENT_ERROR_CODES.has(e.code.toUpperCase())) {
+  const e = err as { responseCode?: unknown; command?: unknown };
+
+  if (typeof e.responseCode === 'number') {
+    return e.responseCode >= 400 && e.responseCode < 500;
+  }
+
+  if (typeof e.command === 'string') {
+    return PRE_TRANSMISSION_COMMANDS.has(e.command.trim().toUpperCase());
+  }
+
+  return false;
+}
+
+/**
+ * Detects errors occurring during or after DATA (or socket dropouts with unknown command),
+ * where the remote SMTP server may already have accepted the message.
+ */
+export function isDeliveryStatusUnknownError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; command?: unknown; responseCode?: unknown };
+
+  // A definitive SMTP 5xx response means the server explicitly rejected the message
+  if (typeof e.responseCode === 'number') {
+    return false;
+  }
+
+  const cmd = typeof e.command === 'string' ? e.command.trim().toUpperCase() : '';
+  const code = typeof e.code === 'string' ? e.code.trim().toUpperCase() : '';
+
+  if (cmd === 'DATA' || cmd === 'BDAT' || cmd === 'QUIT') {
     return true;
   }
-  if (typeof e.responseCode === 'number' && e.responseCode >= 400 && e.responseCode < 500) {
+  if (!cmd && SOCKET_UNCERTAIN_CODES.has(code)) {
     return true;
-  }
-  if (typeof e.message === 'string') {
-    const msg = e.message;
-    if (
-      /\b4\d{2}\b/.test(msg) ||
-      /ETIMEDOUT|ECONNRESET|ECONNECTION|ESOCKET|EAI_AGAIN|temporarily unavailable|try again later|rate limit/i.test(
-        msg
-      )
-    ) {
-      return true;
-    }
   }
   return false;
 }
@@ -126,7 +153,7 @@ export class ScheduleSendWorker {
           });
           sent += 1;
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const rawMessage = err instanceof Error ? err.message : String(err);
           const currentAttempts = item.attempt_count ?? 0;
 
           if (isTransientSmtpError(err) && currentAttempts < RETRY_BACKOFF_MS.length) {
@@ -140,29 +167,32 @@ export class ScheduleSendWorker {
               status: 'scheduled',
               attempt_count: nextAttemptCount,
               next_attempt_at: nextAttemptAt,
-              error_message: `Transient SMTP error (retry ${nextAttemptCount}/${RETRY_BACKOFF_MS.length} at ${nextAttemptAt}): ${message}`,
+              error_message: `Transient SMTP error (retry ${nextAttemptCount}/${RETRY_BACKOFF_MS.length} at ${nextAttemptAt}): ${rawMessage}`,
             });
             this.db.logAudit({
               actor: 'scheduler',
               action: 'email.retry_scheduled',
               target_type: 'outbox',
               target_id: item.id,
-              details: `Retry ${nextAttemptCount}/${RETRY_BACKOFF_MS.length} at ${nextAttemptAt}: ${message}`,
+              details: `Retry ${nextAttemptCount}/${RETRY_BACKOFF_MS.length} at ${nextAttemptAt}: ${rawMessage}`,
             });
             retried += 1;
           } else {
+            const finalMessage = isDeliveryStatusUnknownError(err)
+              ? DELIVERY_STATUS_UNKNOWN_MESSAGE
+              : rawMessage;
             this.db.updateOutboxItem(item.id, {
               status: 'failed',
               attempt_count: currentAttempts + 1,
               next_attempt_at: null,
-              error_message: message,
+              error_message: finalMessage,
             });
             this.db.logAudit({
               actor: 'scheduler',
               action: 'email.send_failed',
               target_type: 'outbox',
               target_id: item.id,
-              details: message,
+              details: finalMessage,
             });
             failed += 1;
           }

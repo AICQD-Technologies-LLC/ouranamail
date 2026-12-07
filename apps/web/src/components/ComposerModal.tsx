@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
-import { X, Send, Clock, Save } from 'lucide-react';
+import { X, Send, Clock, Save, AlertTriangle } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   COMMON_TIMEZONES,
   formatLocalTimePreview,
   nextMorningInZone,
-  zonedWallTimeToUtcIso,
+  zonedWallTimeToUtcIsoWithInfo,
 } from '../lib/timezone';
 import { PublicAccount } from '../types';
 
@@ -36,6 +36,7 @@ export function ComposerModal({
   const [accountId, setAccountId] = useState(defaultAccountId || accounts[0]?.id || '');
   const [toAddr, setToAddr] = useState(initialTo);
   const [ccAddr, setCcAddr] = useState('');
+  const [bccAddr, setBccAddr] = useState('');
   const [subject, setSubject] = useState(initialSubject);
   const [bodyText, setBodyText] = useState(initialBody);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
@@ -56,9 +57,13 @@ export function ComposerModal({
   const scheduledUtcPreview = useMemo(() => {
     if (!scheduleEnabled || !scheduleLocal) return null;
     try {
-      const utcIso = zonedWallTimeToUtcIso(scheduleLocal, timezone);
+      const { utcIso, dstGapWarning } = zonedWallTimeToUtcIsoWithInfo(
+        scheduleLocal,
+        timezone
+      );
       return {
         utcIso,
+        dstGapWarning,
         localPreview: formatLocalTimePreview(utcIso),
       };
     } catch {
@@ -81,12 +86,13 @@ export function ComposerModal({
     try {
       let scheduledIso: string | null = null;
       if (mode === 'schedule') {
-        scheduledIso = zonedWallTimeToUtcIso(scheduleLocal, timezone);
+        scheduledIso = zonedWallTimeToUtcIsoWithInfo(scheduleLocal, timezone).utcIso;
       }
       await api.createOutbox({
         account_id: accountId,
         to_addr: toAddr,
         cc_addr: ccAddr,
+        bcc_addr: bccAddr,
         subject,
         body_text: bodyText,
         mode,
@@ -131,7 +137,7 @@ export function ComposerModal({
                 ))}
               </select>
             </div>
-            <div className="col-span-2">
+            <div className="col-span-3">
               <label className="mb-1 block text-xs font-medium text-slate-400">To</label>
               <input
                 value={toAddr}
@@ -140,12 +146,21 @@ export function ComposerModal({
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
               />
             </div>
-            <div>
+            <div className="col-span-1 sm:col-span-2">
               <label className="mb-1 block text-xs font-medium text-slate-400">Cc</label>
               <input
                 value={ccAddr}
                 onChange={(e) => setCcAddr(e.target.value)}
                 placeholder="optional@domain.com"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <label className="mb-1 block text-xs font-medium text-slate-400">Bcc</label>
+              <input
+                value={bccAddr}
+                onChange={(e) => setBccAddr(e.target.value)}
+                placeholder="optional-bcc@domain.com"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
               />
             </div>
@@ -164,7 +179,7 @@ export function ComposerModal({
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-400">Message</label>
             <textarea
-              rows={9}
+              rows={8}
               value={bodyText}
               onChange={(e) => setBodyText(e.target.value)}
               placeholder="Write your email..."
@@ -229,10 +244,19 @@ export function ComposerModal({
                   </select>
                 </div>
                 {scheduledUtcPreview && (
-                  <p className="text-xs text-indigo-300">
-                    Will send at <span className="font-semibold">{scheduledUtcPreview.localPreview}</span>{' '}
-                    your local time
-                  </p>
+                  <div className="space-y-1">
+                    <p className="text-xs text-indigo-300">
+                      Will send at{' '}
+                      <span className="font-semibold">{scheduledUtcPreview.localPreview}</span>{' '}
+                      your local time
+                    </p>
+                    {scheduledUtcPreview.dstGapWarning && (
+                      <p className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        {scheduledUtcPreview.dstGapWarning}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             )}

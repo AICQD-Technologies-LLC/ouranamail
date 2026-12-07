@@ -501,9 +501,13 @@ export class OuranaMailDB {
           : null;
     }
 
+    const cleanPatch = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined)
+    );
+
     const merged = {
       ...existing,
-      ...patch,
+      ...cleanPatch,
       scheduled_for: normalizedSchedule,
       updated_at: new Date().toISOString(),
     };

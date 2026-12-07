@@ -123,8 +123,8 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
       });
       expect(prodAuth).toBeNull();
 
-      // Loopback in development with blank admin token is allowed
-      const devLoopback = resolveAuthFromHeaders({}, instance.db, {
+      // Loopback in development with blank admin token + loopback Host is allowed
+      const devLoopback = resolveAuthFromHeaders({ host: '127.0.0.1:4545' }, instance.db, {
         adminToken: '',
         remoteAddress: '127.0.0.1',
         nodeEnv: 'development',

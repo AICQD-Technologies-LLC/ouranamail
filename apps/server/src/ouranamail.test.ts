@@ -113,7 +113,8 @@ describe('OuranaMail Core Security, Scheduler & MCP Gateway', () => {
     expect(blockedRes.status).toBe(403);
 
     // 4. AI proposes a scheduled email -> lands safely in pending_approval
-    const dueTime = new Date(Date.now() - 5_000).toISOString();
+    const dueTime = new Date(Date.now() + 60_000).toISOString();
+    const afterDueTime = new Date(Date.now() + 120_000).toISOString();
     const proposeRes = await fetch(`${baseUrl}/api/outbox`, {
       method: 'POST',
       headers: {
@@ -138,10 +139,10 @@ describe('OuranaMail Core Security, Scheduler & MCP Gateway', () => {
     expect(item.created_by).toBe('mcp:antigravity-safe');
 
     // 5. Scheduler tick before human approval must NOT send it
-    const tickBefore = await instance.scheduler.tick();
+    const tickBefore = await instance.scheduler.tick(afterDueTime);
     expect(tickBefore.sent).toBe(0);
 
-    // 6. Human approves -> scheduler dispatches cleanly
+    // 6. Human approves -> scheduler dispatches cleanly when due
     const approveRes = await fetch(`${baseUrl}/api/outbox/${item.id}/approve`, {
       method: 'POST',
       headers: {
@@ -152,7 +153,7 @@ describe('OuranaMail Core Security, Scheduler & MCP Gateway', () => {
     });
     expect(approveRes.status).toBe(200);
 
-    const tickAfter = await instance.scheduler.tick();
+    const tickAfter = await instance.scheduler.tick(afterDueTime);
     expect(tickAfter.sent).toBe(1);
 
     const finalItem = instance.db.getOutboxItem(item.id);
@@ -211,7 +212,7 @@ describe('OuranaMail Core Security, Scheduler & MCP Gateway', () => {
             to: 'colleague@example.edu',
             subject: 'Project Advisory Follow-Up',
             body_text: 'Hello, checking in on next steps...',
-            scheduled_for: '2026-12-07T14:30:00Z',
+            scheduled_for: new Date(Date.now() + 3600_000).toISOString(),
             timezone: 'America/Chicago',
           },
         },

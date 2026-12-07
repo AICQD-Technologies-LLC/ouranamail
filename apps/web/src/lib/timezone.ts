@@ -40,9 +40,12 @@ function getTimeZoneOffsetMs(utcDate: Date, timeZone: string): number {
 
 /**
  * Converts a wall-clock `YYYY-MM-DDTHH:mm` value interpreted in the given IANA timezone
- * into a canonical UTC ISO-8601 string (correctly handles DST transitions).
+ * into a canonical UTC ISO-8601 string and detects Spring-Forward DST gaps.
  */
-export function zonedWallTimeToUtcIso(localDateTime: string, timeZone: string): string {
+export function zonedWallTimeToUtcIsoWithInfo(
+  localDateTime: string,
+  timeZone: string
+): { utcIso: string; dstGapWarning: string | null } {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(
     localDateTime.trim()
   );
@@ -61,26 +64,45 @@ export function zonedWallTimeToUtcIso(localDateTime: string, timeZone: string): 
   const candidate1 = guessUtc - offset1;
   const offset2 = getTimeZoneOffsetMs(new Date(candidate1), timeZone);
   const finalUtc = guessUtc - offset2;
-  return new Date(finalUtc).toISOString();
+  const resultDate = new Date(finalUtc);
+  const utcIso = resultDate.toISOString();
+
+  // Detect DST spring-forward gap by checking round-tripped wall-clock parts in the target zone
+  const roundTripped = getZoneParts(resultDate, timeZone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const mismatch =
+    roundTripped.year !== year ||
+    roundTripped.month !== month ||
+    roundTripped.day !== day ||
+    roundTripped.hour !== hour ||
+    roundTripped.minute !== minute;
+
+  const dstGapWarning = mismatch
+    ? `Warning: ${pad(hour)}:${pad(minute)} does not exist in ${timeZone} due to a Daylight Saving Time transition (adjusted to ${pad(roundTripped.hour)}:${pad(roundTripped.minute)}).`
+    : null;
+
+  return { utcIso, dstGapWarning };
+}
+
+export function zonedWallTimeToUtcIso(localDateTime: string, timeZone: string): string {
+  return zonedWallTimeToUtcIsoWithInfo(localDateTime, timeZone).utcIso;
 }
 
 /**
- * Computes tomorrow's `YYYY-MM-DDTHH:mm` wall-clock string in the target IANA timezone
- * regardless of the user's browser timezone.
+ * Computes "tomorrow" relative to the USER'S local calendar date, then applies the target
+ * wall-clock time (e.g. 08:30). This prevents "Tomorrow 8:30 ET" at 11:30 PM CT from jumping
+ * two calendar days out.
  */
 export function nextMorningInZone(
-  timeZone: string,
+  _timeZone: string,
   hour = 8,
   minute = 30,
   now = new Date()
 ): string {
-  const todayInZone = getZoneParts(now, timeZone);
-  const tomorrow = new Date(
-    Date.UTC(todayInZone.year, todayInZone.month - 1, todayInZone.day + 1)
-  );
+  const tomorrowLocal = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${tomorrow.getUTCFullYear()}-${pad(tomorrow.getUTCMonth() + 1)}-${pad(
-    tomorrow.getUTCDate()
+  return `${tomorrowLocal.getFullYear()}-${pad(tomorrowLocal.getMonth() + 1)}-${pad(
+    tomorrowLocal.getDate()
   )}T${pad(hour)}:${pad(minute)}`;
 }
 

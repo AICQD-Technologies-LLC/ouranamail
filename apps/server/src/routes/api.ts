@@ -9,6 +9,12 @@ import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
+import {
+  DEFAULT_TIMEZONE,
+  isTooFarInPast,
+  isValidIanaTimeZone,
+  parseStrictScheduledFor,
+} from '../util/time.js';
 
 function asyncHandler(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
@@ -18,17 +24,16 @@ function asyncHandler(
   };
 }
 
-const OptionalScheduledForSchema = z.preprocess(
+const RawOptionalScheduledForSchema = z.preprocess(
   (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
-  z
-    .string()
-    .refine((s) => !Number.isNaN(Date.parse(s)), {
-      message: 'scheduled_for must be a valid ISO-8601 date string',
-    })
-    .transform((s) => new Date(s).toISOString())
-    .nullable()
-    .optional()
+  z.string().nullable().optional()
 );
+
+const IanaTimeZoneSchema = z
+  .string()
+  .refine((tz) => isValidIanaTimeZone(tz), {
+    message: 'Invalid IANA timezone identifier',
+  });
 
 const CreateAccountSchema = z.object({
   label: z.string().min(1).max(80),
@@ -53,8 +58,8 @@ const CreateOutboxSchema = z.object({
   body_text: z.string().min(1),
   body_html: z.string().optional().default(''),
   mode: z.enum(['draft', 'propose', 'schedule', 'send_now']).default('draft'),
-  scheduled_for: OptionalScheduledForSchema,
-  timezone: z.string().optional().default('America/Chicago'),
+  scheduled_for: RawOptionalScheduledForSchema,
+  timezone: IanaTimeZoneSchema.optional().default(DEFAULT_TIMEZONE),
 });
 
 const UpdateOutboxSchema = z.object({
@@ -64,13 +69,16 @@ const UpdateOutboxSchema = z.object({
   subject: z.string().min(1).optional(),
   body_text: z.string().min(1).optional(),
   body_html: z.string().optional(),
-  scheduled_for: OptionalScheduledForSchema,
-  timezone: z.string().optional(),
+  scheduled_for: RawOptionalScheduledForSchema,
+  timezone: IanaTimeZoneSchema.optional(),
 });
 
 const ApproveOutboxSchema = z.object({
   send_now: z.boolean().optional().default(false),
-  scheduled_for: OptionalScheduledForSchema,
+  confirm_send_now: z.boolean().optional().default(false),
+  scheduled_for: RawOptionalScheduledForSchema,
+  timezone: IanaTimeZoneSchema.optional(),
+  expected_updated_at: z.string().optional(),
 });
 
 const CreateTokenSchema = z.object({
@@ -95,7 +103,7 @@ export function createApiRouter(deps: {
     res.json({
       ok: true,
       name: 'OuranaMail',
-      version: '0.1.1',
+      version: '0.1.2',
       public_url: process.env.OURANAMAIL_PUBLIC_URL || 'http://localhost:4545',
       admin_auth_required: Boolean(
         (adminToken ?? process.env.OURANAMAIL_ADMIN_TOKEN ?? '').trim()
@@ -280,21 +288,42 @@ export function createApiRouter(deps: {
         return;
       }
 
-      if (data.mode === 'schedule' && !data.scheduled_for) {
+      let normalizedSchedule: string | null = null;
+      if (typeof data.scheduled_for === 'string') {
+        try {
+          normalizedSchedule = parseStrictScheduledFor(data.scheduled_for, data.timezone);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid scheduled_for timestamp',
+          });
+          return;
+        }
+      }
+
+      if (data.mode === 'schedule' && !normalizedSchedule) {
         res.status(400).json({ error: 'scheduled_for required when mode is schedule' });
         return;
       }
 
+      if (
+        (data.mode === 'schedule' || data.mode === 'propose') &&
+        normalizedSchedule &&
+        isTooFarInPast(normalizedSchedule)
+      ) {
+        res.status(400).json({
+          error: 'scheduled_for cannot be more than 5 minutes in the past.',
+        });
+        return;
+      }
+
       let status: OutboxStatus = 'draft';
-      let scheduledFor: string | null = data.scheduled_for ?? null;
+      let scheduledFor: string | null = normalizedSchedule;
       let approvedBy: string | null = null;
 
       if (data.mode === 'propose') {
         status = 'pending_approval';
-        scheduledFor = data.scheduled_for ?? null;
       } else if (data.mode === 'schedule') {
         status = 'scheduled';
-        scheduledFor = data.scheduled_for!;
         approvedBy = auth.actor;
       } else if (data.mode === 'send_now') {
         status = 'scheduled';
@@ -362,7 +391,43 @@ export function createApiRouter(deps: {
       return;
     }
 
-    const patch: Parameters<OuranaMailDB['updateOutboxItem']>[1] = { ...parsed.data };
+    const effectiveTimezone = parsed.data.timezone ?? existing.timezone ?? DEFAULT_TIMEZONE;
+    const patch: Parameters<OuranaMailDB['updateOutboxItem']>[1] = {};
+    if (parsed.data.to_addr !== undefined) patch.to_addr = parsed.data.to_addr;
+    if (parsed.data.cc_addr !== undefined) patch.cc_addr = parsed.data.cc_addr;
+    if (parsed.data.bcc_addr !== undefined) patch.bcc_addr = parsed.data.bcc_addr;
+    if (parsed.data.subject !== undefined) patch.subject = parsed.data.subject;
+    if (parsed.data.body_text !== undefined) patch.body_text = parsed.data.body_text;
+    if (parsed.data.body_html !== undefined) patch.body_html = parsed.data.body_html;
+    if (parsed.data.timezone !== undefined) patch.timezone = parsed.data.timezone;
+
+    if (parsed.data.scheduled_for !== undefined) {
+      if (parsed.data.scheduled_for === null) {
+        patch.scheduled_for = null;
+      } else {
+        try {
+          const normalized = parseStrictScheduledFor(
+            parsed.data.scheduled_for,
+            effectiveTimezone
+          );
+          if (
+            (existing.status === 'pending_approval' || existing.status === 'scheduled') &&
+            isTooFarInPast(normalized)
+          ) {
+            res.status(400).json({
+              error: 'scheduled_for cannot be more than 5 minutes in the past.',
+            });
+            return;
+          }
+          patch.scheduled_for = normalized;
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid scheduled_for timestamp',
+          });
+          return;
+        }
+      }
+    }
 
     // Editing a scheduled item: admin keeps scheduled + refreshes approval audit; non-admin resets to pending_approval
     if (existing.status === 'scheduled') {
@@ -376,7 +441,32 @@ export function createApiRouter(deps: {
       }
     }
 
+    // Detect non-admin recipient modifications for audit visibility
+    const recipientChanges: string[] = [];
+    if (!auth.isAdmin) {
+      if (parsed.data.to_addr !== undefined && parsed.data.to_addr !== existing.to_addr) {
+        recipientChanges.push(`to: "${existing.to_addr}" -> "${parsed.data.to_addr}"`);
+      }
+      if (parsed.data.cc_addr !== undefined && parsed.data.cc_addr !== existing.cc_addr) {
+        recipientChanges.push(`cc: "${existing.cc_addr}" -> "${parsed.data.cc_addr}"`);
+      }
+      if (parsed.data.bcc_addr !== undefined && parsed.data.bcc_addr !== existing.bcc_addr) {
+        recipientChanges.push(`bcc: "${existing.bcc_addr}" -> "${parsed.data.bcc_addr}"`);
+      }
+    }
+
     const updated = db.updateOutboxItem(existing.id, patch);
+
+    if (recipientChanges.length > 0) {
+      db.logAudit({
+        actor: auth.actor,
+        action: 'outbox.recipients_edited',
+        target_type: 'outbox',
+        target_id: existing.id,
+        details: recipientChanges.join('; '),
+      });
+    }
+
     db.logAudit({
       actor: auth.actor,
       action: 'outbox.update',
@@ -403,6 +493,18 @@ export function createApiRouter(deps: {
         return;
       }
 
+      // Optimistic concurrency check: reject if item was modified since reviewer loaded it
+      if (
+        parsed.data.expected_updated_at !== undefined &&
+        parsed.data.expected_updated_at !== existing.updated_at
+      ) {
+        res.status(409).json({
+          error: 'Item changed since you opened it',
+          code: 'ITEM_CHANGED',
+        });
+        return;
+      }
+
       if (existing.status !== 'draft' && existing.status !== 'pending_approval') {
         res.status(409).json({
           error: `Only 'draft' or 'pending_approval' items can be approved (current status: '${existing.status}').`,
@@ -410,19 +512,47 @@ export function createApiRouter(deps: {
         return;
       }
 
+      const effectiveTz = parsed.data.timezone ?? existing.timezone ?? DEFAULT_TIMEZONE;
+      let overrideSchedule: string | null = null;
+      if (typeof parsed.data.scheduled_for === 'string') {
+        try {
+          overrideSchedule = parseStrictScheduledFor(parsed.data.scheduled_for, effectiveTz);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid scheduled_for timestamp',
+          });
+          return;
+        }
+      }
+
       const sendNow = parsed.data.send_now;
-      const targetSchedule = parsed.data.scheduled_for ?? existing.scheduled_for;
+      const confirmSendNow = parsed.data.confirm_send_now;
+      const targetSchedule = overrideSchedule ?? existing.scheduled_for;
 
       if (!sendNow && !targetSchedule) {
         res.status(400).json({ error: 'scheduled_for required' });
         return;
       }
 
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+
+      // Past-due guard: don't silently send past-due scheduled items unless explicitly confirmed
+      const isPastDue = !sendNow && targetSchedule !== null && Date.parse(targetSchedule) < nowMs;
+      if (isPastDue && !confirmSendNow) {
+        res.status(409).json({
+          error: 'Scheduled time has already passed. Confirm send_now or choose a new time.',
+          code: 'SCHEDULE_IN_PAST',
+        });
+        return;
+      }
+
+      const shouldDispatchNow = sendNow || (isPastDue && confirmSendNow);
 
       db.updateOutboxItem(existing.id, {
         status: 'scheduled',
-        scheduled_for: sendNow ? now : targetSchedule!,
+        scheduled_for: shouldDispatchNow ? now : targetSchedule!,
+        timezone: parsed.data.timezone ?? existing.timezone,
         approved_by: req.ouranaAuth!.actor,
         approved_at: now,
         attempt_count: 0,
@@ -435,12 +565,12 @@ export function createApiRouter(deps: {
         action: 'outbox.approve',
         target_type: 'outbox',
         target_id: existing.id,
-        details: sendNow
+        details: shouldDispatchNow
           ? 'Approved for immediate send'
           : `Approved for scheduled send (${targetSchedule})`,
       });
 
-      if (sendNow) {
+      if (shouldDispatchNow) {
         await scheduler.tick(now);
       }
 

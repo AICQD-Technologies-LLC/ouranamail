@@ -18,6 +18,15 @@ declare global {
   }
 }
 
+const REVERSE_PROXY_HEADERS = [
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-real-ip',
+  'forwarded',
+] as const;
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
 export function timingSafeTokenEqual(provided: string, expected: string): boolean {
   const digestA = crypto.createHash('sha256').update(provided, 'utf8').digest();
   const digestB = crypto.createHash('sha256').update(expected, 'utf8').digest();
@@ -31,6 +40,40 @@ export function isLoopbackAddress(remoteAddress?: string | null): boolean {
     remoteAddress === '::1' ||
     remoteAddress === '::ffff:127.0.0.1'
   );
+}
+
+export function isLoopbackBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return LOOPBACK_HOSTS.has(normalized);
+}
+
+export function hasReverseProxyHeaders(
+  headers: Record<string, string | string[] | undefined>
+): boolean {
+  for (const name of REVERSE_PROXY_HEADERS) {
+    const val = headers[name];
+    if (Array.isArray(val) ? val.some((v) => v.trim() !== '') : typeof val === 'string' && val.trim() !== '') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isLoopbackHostHeader(hostHeader?: string | string[]): boolean {
+  const raw = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return false;
+  let hostname: string;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end === -1) return false;
+    hostname = trimmed.slice(0, end + 1);
+  } else {
+    const colonIdx = trimmed.indexOf(':');
+    hostname = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
+  }
+  return LOOPBACK_HOSTS.has(hostname);
 }
 
 export interface ResolveAuthOptions {
@@ -91,8 +134,14 @@ export function resolveAuthFromHeaders(
   }
 
   // 3. When no admin token is configured, allow no-header admin fallback ONLY
-  //    for loopback clients in non-production environments.
-  if (nodeEnv !== 'production' && isLoopbackAddress(options?.remoteAddress)) {
+  //    for direct loopback clients in non-production with a loopback Host header
+  //    and zero reverse-proxy forwarding headers.
+  if (
+    nodeEnv !== 'production' &&
+    isLoopbackAddress(options?.remoteAddress) &&
+    !hasReverseProxyHeaders(headers) &&
+    isLoopbackHostHeader(headers.host)
+  ) {
     return {
       actor: 'web-ui',
       scopes: [...ALL_SCOPES],

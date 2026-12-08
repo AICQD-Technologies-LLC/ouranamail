@@ -1,1 +1,1 @@
-70cfe246fd7fe9e0b41855142f4fd6bfda39498da3e20420c3c84e272bcf5378  ouranamail-v0.1.6.zip
+61fd12b697b40762d9afbd7f026c4a3b8d05a23c5d2d5c02d6f94e8923b0bcbd  ouranamail-v0.1.7.zip

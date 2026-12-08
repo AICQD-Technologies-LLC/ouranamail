@@ -7,6 +7,14 @@ export const ALL_SCOPES: readonly TokenScope[] = [
   'mail.send',
 ] as const;
 
+export const PAIRING_ALLOWED_SCOPES: readonly TokenScope[] = [
+  'mail.read',
+  'mail.draft',
+  'mail.schedule',
+] as const;
+
+export type PairingStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'consumed';
+
 export type OutboxStatus =
   | 'draft'
   | 'pending_approval'
@@ -135,4 +143,32 @@ export interface AuditLogRecord {
   target_id: string | null;
   details: string;
   created_at: string;
+}
+
+export interface PairingRequestRecord {
+  id: string;
+  client_name: string;
+  requested_scopes: string; // JSON array of TokenScope
+  client_secret_hash: string;
+  display_code: string;
+  status: PairingStatus;
+  encrypted_token: string | null;
+  token_id: string | null;
+  approved_by: string | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
+}
+
+export interface PublicPairingRequest {
+  pairing_id: string;
+  client_name: string;
+  requested_scopes: TokenScope[];
+  display_code: string;
+  status: PairingStatus;
+  token_id: string | null;
+  approved_by: string | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
 }

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Copy, Check, Trash2, ShieldAlert, Terminal, Power } from 'lucide-react';
+import { KeyRound, Copy, Check, Trash2, ShieldAlert, Terminal, Power, Link2, CheckCircle2, XCircle } from 'lucide-react';
 import { api } from '../lib/api';
-import { AuditLogRecord, AutostartStatus, PublicApiToken, TokenScope } from '../types';
+import { AuditLogRecord, AutostartStatus, PublicApiToken, PublicPairingRequest, TokenScope } from '../types';
 
 interface Props {
   tokens: PublicApiToken[];
+  pendingPairings?: PublicPairingRequest[];
   auditLogs: AuditLogRecord[];
   publicUrl: string;
   onRefresh: () => void;
@@ -25,7 +26,13 @@ const ALL_SCOPES: { id: TokenScope; label: string; desc: string }[] = [
   },
 ];
 
-export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) {
+export function TokensPanel({
+  tokens,
+  pendingPairings: initialPairings = [],
+  auditLogs,
+  publicUrl,
+  onRefresh,
+}: Props) {
   const [name, setName] = useState('Antigravity Agent');
   const [selectedScopes, setSelectedScopes] = useState<TokenScope[]>([
     'mail.read',
@@ -36,9 +43,74 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  const [pairings, setPairings] = useState<PublicPairingRequest[]>(initialPairings);
+  const [pairingBusyId, setPairingBusyId] = useState<string | null>(null);
+  const [pairingNotice, setPairingNotice] = useState<string | null>(null);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPairings(initialPairings);
+  }, [initialPairings]);
+
+  useEffect(() => {
+    let active = true;
+    const pollPairings = () => {
+      api
+        .listPendingPairings()
+        .then((res) => {
+          if (active) setPairings(res.pairings);
+        })
+        .catch(() => {
+          // Ignore transient polling failures
+        });
+    };
+    pollPairings();
+    const timer = window.setInterval(pollPairings, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleApprovePairing = async (pairing: PublicPairingRequest) => {
+    setPairingBusyId(pairing.pairing_id);
+    setPairingError(null);
+    setPairingNotice(null);
+    try {
+      await api.approvePairing(pairing.pairing_id);
+      setPairingNotice(
+        `Approved pairing for "${pairing.client_name}" (code ${pairing.display_code}).`
+      );
+      setPairings((prev) => prev.filter((p) => p.pairing_id !== pairing.pairing_id));
+      onRefresh();
+    } catch (err) {
+      setPairingError(err instanceof Error ? err.message : 'Failed to approve pairing');
+    } finally {
+      setPairingBusyId(null);
+    }
+  };
+
+  const handleDenyPairing = async (pairing: PublicPairingRequest) => {
+    setPairingBusyId(pairing.pairing_id);
+    setPairingError(null);
+    setPairingNotice(null);
+    try {
+      await api.denyPairing(pairing.pairing_id);
+      setPairingNotice(
+        `Denied pairing request from "${pairing.client_name}" (code ${pairing.display_code}).`
+      );
+      setPairings((prev) => prev.filter((p) => p.pairing_id !== pairing.pairing_id));
+      onRefresh();
+    } catch (err) {
+      setPairingError(err instanceof Error ? err.message : 'Failed to deny pairing');
+    } finally {
+      setPairingBusyId(null);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -125,6 +197,97 @@ export function TokensPanel({ tokens, auditLogs, publicUrl, onRefresh }: Props) 
             <code className="text-amber-300">mail.send</code> unchecked to keep all AI emails inside
             your Human-in-the-Loop Approval Queue.
           </p>
+        </div>
+
+        {/* Pending Client Pairing Requests */}
+        <div
+          className={`rounded-2xl border p-5 space-y-3 ${
+            pairings.length > 0
+              ? 'border-amber-500/50 bg-amber-500/10'
+              : 'border-slate-800 bg-slate-900/80'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Link2 className="h-4 w-4 text-amber-400" />
+              Pending Pairing Requests ({pairings.length})
+            </div>
+            <span className="text-[11px] text-slate-400">
+              Loopback-only &middot; Scoped tokens only (never mail.send or admin)
+            </span>
+          </div>
+
+          {pairingNotice && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+              {pairingNotice}
+            </div>
+          )}
+          {pairingError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {pairingError}
+            </div>
+          )}
+
+          {pairings.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No pending pairing requests. When a local client such as Ourana Desktop asks to pair,
+              verify the 6-character code here before approving.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {pairings.map((p) => {
+                const busy = pairingBusyId === p.pairing_id;
+                return (
+                  <div
+                    key={p.pairing_id}
+                    className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-500/30 bg-slate-950/80 p-4"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="text-sm font-semibold text-white">{p.client_name}</span>
+                        <span className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-0.5 font-mono text-sm font-bold tracking-widest text-amber-200">
+                          {p.display_code}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {p.requested_scopes.map((sc) => (
+                          <span
+                            key={sc}
+                            className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+                          >
+                            {sc}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Expires at {new Date(p.expires_at).toLocaleTimeString()}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleApprovePairing(p)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {busy ? 'Working...' : 'Approve'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleDenyPairing(p)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Background & Auto-Start Settings (hidden when unavailable, e.g. Docker) */}

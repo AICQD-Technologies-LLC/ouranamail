@@ -8,6 +8,7 @@ import {
   OutboxRecord,
   PublicAccount,
   PublicApiToken,
+  PublicPairingRequest,
   TokenScope,
 } from '../types';
 
@@ -263,6 +264,19 @@ export const api = {
     }),
   revokeToken: (id: string) =>
     request<{ ok: boolean }>(`/api/tokens/${id}`, { method: 'DELETE' }),
+
+  listPendingPairings: () =>
+    request<{ pairings: PublicPairingRequest[] }>('/api/pairing/pending'),
+  approvePairing: (id: string) =>
+    request<{ ok: boolean; pairing: PublicPairingRequest; token: PublicApiToken }>(
+      `/api/pairing/${encodeURIComponent(id)}/approve`,
+      { method: 'POST' }
+    ),
+  denyPairing: (id: string) =>
+    request<{ ok: boolean; pairing: PublicPairingRequest }>(
+      `/api/pairing/${encodeURIComponent(id)}/deny`,
+      { method: 'POST' }
+    ),
 
   listAudit: () => request<{ logs: AuditLogRecord[] }>('/api/audit?limit=40'),
 

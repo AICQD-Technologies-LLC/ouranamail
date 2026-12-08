@@ -52,6 +52,7 @@ import {
   OutboxRecord,
   PublicAccount,
   PublicApiToken,
+  PublicPairingRequest,
 } from './types';
 import { AccountModal } from './components/AccountModal';
 import { ComposerModal } from './components/ComposerModal';
@@ -229,6 +230,7 @@ export function App() {
   const [outbox, setOutbox] = useState<OutboxRecord[]>([]);
   const [outboxLoaded, setOutboxLoaded] = useState(false);
   const [tokens, setTokens] = useState<PublicApiToken[]>([]);
+  const [pendingPairings, setPendingPairings] = useState<PublicPairingRequest[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
 
   const [search, setSearch] = useState('');
@@ -290,12 +292,13 @@ export function App() {
         return;
       }
 
-      const [accRes, msgRes, outRes, tokRes, audRes] = await Promise.all([
+      const [accRes, msgRes, outRes, tokRes, audRes, pairRes] = await Promise.all([
         api.listAccounts(),
         api.listMessages({ account_id: accountFilter || undefined, q: search || undefined }),
         api.listOutbox({ account_id: accountFilter || undefined }),
         api.listTokens(),
         api.listAudit(),
+        api.listPendingPairings().catch(() => ({ pairings: [] })),
       ]);
       setNeedsLogin(false);
       setAccounts(accRes.accounts);
@@ -303,6 +306,7 @@ export function App() {
       setOutbox(outRes.items);
       setOutboxLoaded(true);
       setTokens(tokRes.tokens);
+      setPendingPairings(pairRes.pairings);
       setAuditLogs(audRes.logs);
     } catch (err) {
       if (handleAuthError(err)) return;
@@ -385,6 +389,7 @@ export function App() {
     setMessages([]);
     setOutbox([]);
     setTokens([]);
+    setPendingPairings([]);
     setAuditLogs([]);
     setNeedsLogin(true);
   };
@@ -738,7 +743,11 @@ export function App() {
                 id: 'tokens',
                 label: 'Settings & AI Plugins',
                 icon: KeyRound,
-                count: tokens.filter((t) => !t.revoked_at).length,
+                count:
+                  pendingPairings.length > 0
+                    ? pendingPairings.length
+                    : tokens.filter((t) => !t.revoked_at).length,
+                highlight: pendingPairings.length > 0,
               },
             ] as const
           ).map((item) => {
@@ -845,6 +854,7 @@ export function App() {
         {view === 'tokens' ? (
           <TokensPanel
             tokens={tokens}
+            pendingPairings={pendingPairings}
             auditLogs={auditLogs}
             publicUrl={health?.public_url || 'http://localhost:4545'}
             onRefresh={() => refreshAll()}

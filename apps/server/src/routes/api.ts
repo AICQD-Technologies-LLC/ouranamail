@@ -20,7 +20,7 @@ import {
 import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
-import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
+import { ALL_SCOPES, OutboxStatus, PAIRING_ALLOWED_SCOPES, TokenScope } from '../types.js';
 import {
   buildOutboxReviewUrl,
   getRepoRoot,
@@ -79,8 +79,33 @@ function isDirectLocalHttpRequest(
 ): boolean {
   if (!serverAllowsLocalPathAttachments(serverOpts)) return false;
   if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
-  if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers.forwarded ||
+    req.headers['x-real-ip'] ||
+    req.headers['x-forwarded-host']
+  ) {
+    return false;
+  }
   return true;
+}
+
+const PairingRequestBodySchema = z.object({
+  client_name: z.string().trim().min(1).max(80),
+  requested_scopes: z.array(z.string().trim().min(1)).min(1).max(10),
+  client_secret_hash: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-fA-F]{64}$/, 'client_secret_hash must be a 64-character SHA-256 hex digest'),
+});
+
+export interface PairingOptions {
+  ttlMs?: number;
+  maxPending?: number;
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
+  pollRateLimitMax?: number;
+  pollRateLimitWindowMs?: number;
 }
 
 const CreateOutboxSchema = z.object({
@@ -155,6 +180,7 @@ export function createApiRouter(deps: {
   host?: string;
   publicUrl?: string;
   system?: Partial<SystemControls>;
+  pairing?: PairingOptions;
 }): Router {
   const { db, mailEngine, scheduler, adminToken, nodeEnv, host } = deps;
   const publicBaseUrl = resolvePublicBaseUrl(deps.publicUrl);
@@ -180,6 +206,17 @@ export function createApiRouter(deps: {
 
   // Public health & capability metadata
   const serverVersion = getServerVersion();
+  const authMiddleware = createAuthMiddleware(db, { adminToken, nodeEnv });
+
+  const pairingTtlMs = deps.pairing?.ttlMs ?? 5 * 60_000;
+  const pairingMaxPending = deps.pairing?.maxPending ?? 3;
+  const pairingRateLimitMax = deps.pairing?.rateLimitMax ?? 10;
+  const pairingRateLimitWindowMs = deps.pairing?.rateLimitWindowMs ?? 60_000;
+  const pairingPollRateLimitMax = deps.pairing?.pollRateLimitMax ?? 60;
+  const pairingPollRateLimitWindowMs = deps.pairing?.pollRateLimitWindowMs ?? 60_000;
+  const pairingRequestTimestamps: number[] = [];
+  const pairingPollTimestamps: number[] = [];
+
   router.get('/health', (_req, res) => {
     res.json({
       ok: true,
@@ -193,8 +230,295 @@ export function createApiRouter(deps: {
     });
   });
 
+  // ---------- Local Client Pairing (Direct Loopback Only) ----------
+
+  router.post('/pairing/request', (req, res) => {
+    if (!isDirectLocalHttpRequest(req, { nodeEnv, host })) {
+      res.status(403).json({
+        error: 'Pairing requests are only accepted via direct loopback connections on local development servers.',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    while (
+      pairingRequestTimestamps.length > 0 &&
+      nowMs - pairingRequestTimestamps[0] >= pairingRateLimitWindowMs
+    ) {
+      pairingRequestTimestamps.shift();
+    }
+    if (pairingRequestTimestamps.length >= pairingRateLimitMax) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((pairingRateLimitWindowMs - (nowMs - pairingRequestTimestamps[0])) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Too many pairing requests. Please wait and try again.',
+      });
+      return;
+    }
+    pairingRequestTimestamps.push(nowMs);
+
+    const parsed = PairingRequestBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid pairing request payload',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const allowedScopes = new Set<string>(PAIRING_ALLOWED_SCOPES);
+    const disallowed = parsed.data.requested_scopes.filter((s) => !allowedScopes.has(s));
+    if (disallowed.length > 0) {
+      db.logAudit({
+        actor: `pairing:${parsed.data.client_name}`,
+        action: 'pairing.request_rejected',
+        target_type: 'pairing',
+        details: `Rejected disallowed scope(s): ${disallowed.join(', ')}`,
+      });
+      res.status(403).json({
+        error: `Disallowed pairing scope(s): ${disallowed.join(', ')}. Only mail.read, mail.draft, and mail.schedule are permitted.`,
+      });
+      return;
+    }
+
+    const uniqueScopes = Array.from(new Set(parsed.data.requested_scopes)) as TokenScope[];
+
+    if (db.countActivePendingPairings() >= pairingMaxPending) {
+      res.status(429).json({
+        error: `Too many pending pairing requests (maximum ${pairingMaxPending}). Approve, deny, or wait for an existing request to expire.`,
+      });
+      return;
+    }
+
+    const pairing = db.createPairingRequest({
+      client_name: parsed.data.client_name,
+      requested_scopes: uniqueScopes,
+      client_secret_hash: parsed.data.client_secret_hash,
+      ttlMs: pairingTtlMs,
+    });
+
+    db.logAudit({
+      actor: `pairing:${parsed.data.client_name}`,
+      action: 'pairing.request',
+      target_type: 'pairing',
+      target_id: pairing.pairing_id,
+      details: `Code ${pairing.display_code}, scopes: ${pairing.requested_scopes.join(', ')}`,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({
+      pairing_id: pairing.pairing_id,
+      display_code: pairing.display_code,
+      expires_at: pairing.expires_at,
+    });
+  });
+
+  // Registered before GET /pairing/:id so '/pairing/pending' never collides with ':id'
+  router.get('/pairing/pending', authMiddleware, requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ pairings: db.listPendingPairings() });
+  });
+
+  router.get('/pairing/:id', (req, res) => {
+    if (!isDirectLocalHttpRequest(req, { nodeEnv, host })) {
+      res.status(403).json({
+        error: 'Pairing retrieval is only accepted via direct loopback connections on local development servers.',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    while (
+      pairingPollTimestamps.length > 0 &&
+      nowMs - pairingPollTimestamps[0] >= pairingPollRateLimitWindowMs
+    ) {
+      pairingPollTimestamps.shift();
+    }
+    if (pairingPollTimestamps.length >= pairingPollRateLimitMax) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((pairingPollRateLimitWindowMs - (nowMs - pairingPollTimestamps[0])) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Too many pairing status requests. Please wait and try again.',
+      });
+      return;
+    }
+    pairingPollTimestamps.push(nowMs);
+
+    const id = String(req.params.id);
+    const pairing = db.getPairingRequestInternal(id);
+    if (!pairing) {
+      res.status(404).json({ error: 'Pairing request not found' });
+      return;
+    }
+
+    const rawSecret =
+      typeof req.query.secret === 'string'
+        ? req.query.secret
+        : typeof req.headers['x-pairing-secret'] === 'string'
+          ? req.headers['x-pairing-secret']
+          : '';
+    if (!rawSecret) {
+      res.status(401).json({ error: 'Missing pairing secret' });
+      return;
+    }
+
+    const providedDigest = crypto.createHash('sha256').update(rawSecret, 'utf8').digest();
+    const expectedDigest = Buffer.from(pairing.client_secret_hash, 'hex');
+    if (
+      expectedDigest.length !== providedDigest.length ||
+      !crypto.timingSafeEqual(providedDigest, expectedDigest)
+    ) {
+      db.logAudit({
+        actor: `pairing:${pairing.client_name}`,
+        action: 'pairing.secret_invalid',
+        target_type: 'pairing',
+        target_id: pairing.id,
+        details: 'Rejected pairing retrieval with invalid client secret',
+      });
+      res.status(401).json({ error: 'Invalid pairing secret' });
+      return;
+    }
+
+    db.expireStalePairings();
+    const current = db.getPairingRequestInternal(id);
+    if (!current) {
+      res.status(404).json({ error: 'Pairing request not found' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (
+      current.status === 'expired' ||
+      current.status === 'denied' ||
+      current.status === 'consumed'
+    ) {
+      res.status(410).json({
+        error: `Pairing request is ${current.status}.`,
+        status: current.status,
+      });
+      return;
+    }
+
+    if (current.status === 'pending') {
+      res.json({
+        status: 'pending',
+        pairing_id: current.id,
+        expires_at: current.expires_at,
+      });
+      return;
+    }
+
+    // status === 'approved': consume atomically and return newly minted token exactly once
+    const consumed = db.consumeApprovedPairingToken(current.id);
+    if (!consumed) {
+      res.status(410).json({
+        error: 'Pairing token has already been retrieved or expired.',
+        status: 'consumed',
+      });
+      return;
+    }
+
+    db.logAudit({
+      actor: `pairing:${consumed.client_name}`,
+      action: 'pairing.token_issued',
+      target_type: 'api_token',
+      target_id: consumed.token_id,
+      details: `Delivered paired token for ${consumed.client_name} (${consumed.scopes.join(', ')}) via ${current.id}`,
+    });
+
+    res.json({
+      status: 'approved',
+      pairing_id: current.id,
+      token: consumed.token,
+      token_id: consumed.token_id,
+      client_name: consumed.client_name,
+      scopes: consumed.scopes,
+    });
+  });
+
   // Protect all remaining /api routes
-  router.use(createAuthMiddleware(db, { adminToken, nodeEnv }));
+  router.use(authMiddleware);
+
+  router.post('/pairing/:id/approve', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const result = db.approvePairingRequest(id, req.ouranaAuth!.actor);
+    if (!result.ok) {
+      if (result.reason === 'not_found') {
+        res.status(404).json({ error: 'Pairing request not found' });
+        return;
+      }
+      if (result.reason === 'expired') {
+        res.status(410).json({ error: 'Pairing request has expired', status: 'expired' });
+        return;
+      }
+      res.status(409).json({
+        error: `Pairing request cannot be approved (current status: '${result.status}')`,
+        status: result.status,
+      });
+      return;
+    }
+
+    db.logAudit({
+      actor: req.ouranaAuth!.actor,
+      action: 'pairing.approve',
+      target_type: 'pairing',
+      target_id: result.pairing.pairing_id,
+      details: `Approved ${result.pairing.client_name} (code ${result.pairing.display_code}, scopes: ${result.pairing.requested_scopes.join(', ')}, token: ${result.token.id})`,
+    });
+    db.logAudit({
+      actor: req.ouranaAuth!.actor,
+      action: 'token.create',
+      target_type: 'api_token',
+      target_id: result.token.id,
+      details: `Paired client ${result.pairing.client_name}; Scopes: ${result.token.scopes.join(', ')}`,
+    });
+
+    res.json({
+      ok: true,
+      pairing: result.pairing,
+      token: result.token,
+    });
+  });
+
+  router.post('/pairing/:id/deny', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const result = db.denyPairingRequest(id);
+    if (!result.ok) {
+      if (result.reason === 'not_found') {
+        res.status(404).json({ error: 'Pairing request not found' });
+        return;
+      }
+      if (result.reason === 'expired') {
+        res.status(410).json({ error: 'Pairing request has expired', status: 'expired' });
+        return;
+      }
+      res.status(409).json({
+        error: `Pairing request cannot be denied (current status: '${result.status}')`,
+        status: result.status,
+      });
+      return;
+    }
+
+    db.logAudit({
+      actor: req.ouranaAuth!.actor,
+      action: 'pairing.deny',
+      target_type: 'pairing',
+      target_id: result.pairing.pairing_id,
+      details: `Denied ${result.pairing.client_name} (code ${result.pairing.display_code})`,
+    });
+
+    res.json({
+      ok: true,
+      pairing: result.pairing,
+    });
+  });
 
   // ---------- Accounts ----------
 

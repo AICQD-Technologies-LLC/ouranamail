@@ -92,6 +92,19 @@ export interface PublicApiToken {
   created_at: string;
 }
 
+export interface PublicPairingRequest {
+  pairing_id: string;
+  client_name: string;
+  requested_scopes: TokenScope[];
+  display_code: string;
+  status: 'pending' | 'approved' | 'denied' | 'expired' | 'consumed';
+  token_id: string | null;
+  approved_by: string | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
+}
+
 export interface AuditLogRecord {
   id: string;
   actor: string;

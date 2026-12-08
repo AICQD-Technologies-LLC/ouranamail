@@ -12,11 +12,15 @@ import {
   OutboxAttachmentRecord,
   OutboxRecord,
   OutboxStatus,
+  PAIRING_ALLOWED_SCOPES,
+  PairingRequestRecord,
+  PairingStatus,
   PublicAccount,
   PublicApiToken,
+  PublicPairingRequest,
   TokenScope,
 } from '../types.js';
-import { encryptSecret, generateApiToken, hashApiToken } from '../crypto/secrets.js';
+import { decryptSecret, encryptSecret, generateApiToken, hashApiToken } from '../crypto/secrets.js';
 import {
   AttachmentError,
   getMaxTotalAttachmentBytes,
@@ -172,6 +176,24 @@ export class OuranaMailDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS pairing_requests (
+        id TEXT PRIMARY KEY,
+        client_name TEXT NOT NULL,
+        requested_scopes TEXT NOT NULL,
+        client_secret_hash TEXT NOT NULL,
+        display_code TEXT NOT NULL,
+        status TEXT NOT NULL,
+        encrypted_token TEXT,
+        token_id TEXT,
+        approved_by TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pairing_status_expires
+        ON pairing_requests(status, expires_at);
     `);
 
     // Guarded ALTER TABLE migrations for existing databases
@@ -946,6 +968,266 @@ export class OuranaMailDB {
       .prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
       .run(new Date().toISOString(), id);
     return Number(res.changes) > 0;
+  }
+
+  // ---------- One-Time Local Client Pairing ----------
+
+  private static readonly PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+  private generatePairingDisplayCode(): string {
+    const bytes = crypto.randomBytes(6);
+    let out = '';
+    for (let i = 0; i < 6; i += 1) {
+      out += OuranaMailDB.PAIRING_CODE_ALPHABET[bytes[i] & 31];
+    }
+    return out;
+  }
+
+  private toPublicPairing(row: PairingRequestRecord): PublicPairingRequest {
+    return {
+      pairing_id: row.id,
+      client_name: row.client_name,
+      requested_scopes: JSON.parse(row.requested_scopes) as TokenScope[],
+      display_code: row.display_code,
+      status: row.status,
+      token_id: row.token_id,
+      approved_by: row.approved_by,
+      created_at: row.created_at,
+      expires_at: row.expires_at,
+      resolved_at: row.resolved_at,
+    };
+  }
+
+  public expireStalePairings(nowIso = new Date().toISOString()): number {
+    const expiredApproved = this.db
+      .prepare(
+        `SELECT id, client_name, token_id FROM pairing_requests
+         WHERE status = 'approved' AND expires_at <= ? AND token_id IS NOT NULL`
+      )
+      .all(nowIso) as unknown as Array<{ id: string; client_name: string; token_id: string }>;
+
+    const res = this.db
+      .prepare(
+        `UPDATE pairing_requests
+         SET status = 'expired', encrypted_token = NULL, resolved_at = COALESCE(resolved_at, ?)
+         WHERE status IN ('pending', 'approved') AND expires_at <= ?`
+      )
+      .run(nowIso, nowIso);
+
+    for (const row of expiredApproved) {
+      if (this.revokeApiToken(row.token_id)) {
+        this.logAudit({
+          actor: 'system:pairing_expiry',
+          action: 'token.revoke',
+          target_type: 'api_token',
+          target_id: row.token_id,
+          details: `Auto-revoked unretrieved token from expired pairing ${row.id} (${row.client_name})`,
+        });
+      }
+    }
+
+    return Number(res.changes);
+  }
+
+  public countActivePendingPairings(nowIso = new Date().toISOString()): number {
+    this.expireStalePairings(nowIso);
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM pairing_requests WHERE status = 'pending'`)
+      .get() as unknown as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
+  public createPairingRequest(input: {
+    client_name: string;
+    requested_scopes: TokenScope[];
+    client_secret_hash: string;
+    ttlMs?: number;
+    nowIso?: string;
+  }): PublicPairingRequest {
+    const allowedSet = new Set<string>(PAIRING_ALLOWED_SCOPES);
+    if (
+      !input.requested_scopes.length ||
+      input.requested_scopes.some((s) => !allowedSet.has(s))
+    ) {
+      throw new Error('Requested scopes contain a disallowed scope for pairing.');
+    }
+
+    const nowMs = input.nowIso ? Date.parse(input.nowIso) : Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const ttlMs = input.ttlMs ?? 5 * 60_000;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const id = `pair_${crypto.randomUUID().slice(0, 12)}`;
+    const displayCode = this.generatePairingDisplayCode();
+
+    this.db
+      .prepare(
+        `INSERT INTO pairing_requests (
+          id, client_name, requested_scopes, client_secret_hash, display_code,
+          status, encrypted_token, token_id, approved_by, created_at, expires_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?, NULL)`
+      )
+      .run(
+        id,
+        input.client_name,
+        JSON.stringify(input.requested_scopes),
+        input.client_secret_hash.toLowerCase(),
+        displayCode,
+        createdAt,
+        expiresAt
+      );
+
+    const row = this.getPairingRequestInternal(id)!;
+    return this.toPublicPairing(row);
+  }
+
+  public getPairingRequestInternal(id: string): PairingRequestRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM pairing_requests WHERE id = ?')
+      .get(id) as unknown as PairingRequestRecord | undefined;
+    return row ?? null;
+  }
+
+  public listPendingPairings(nowIso = new Date().toISOString()): PublicPairingRequest[] {
+    this.expireStalePairings(nowIso);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM pairing_requests
+         WHERE status = 'pending'
+         ORDER BY created_at DESC`
+      )
+      .all() as unknown as PairingRequestRecord[];
+    return rows.map((r) => this.toPublicPairing(r));
+  }
+
+  public approvePairingRequest(
+    id: string,
+    approvedBy: string,
+    nowIso = new Date().toISOString()
+  ):
+    | { ok: true; pairing: PublicPairingRequest; token: PublicApiToken }
+    | { ok: false; reason: 'not_found' | 'expired' | 'not_pending'; status?: PairingStatus } {
+    this.expireStalePairings(nowIso);
+    const existing = this.getPairingRequestInternal(id);
+    if (!existing) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (existing.status === 'expired') {
+      return { ok: false, reason: 'expired', status: existing.status };
+    }
+    if (existing.status !== 'pending') {
+      return { ok: false, reason: 'not_pending', status: existing.status };
+    }
+
+    const allowedSet = new Set<string>(PAIRING_ALLOWED_SCOPES);
+    const scopes = (JSON.parse(existing.requested_scopes) as TokenScope[]).filter((s) =>
+      allowedSet.has(s)
+    );
+    if (scopes.length === 0) {
+      return { ok: false, reason: 'not_pending', status: existing.status };
+    }
+
+    const { record, plaintextToken } = this.createApiToken(existing.client_name, scopes);
+    const encryptedToken = encryptSecret(plaintextToken);
+
+    const res = this.db
+      .prepare(
+        `UPDATE pairing_requests
+         SET status = 'approved', encrypted_token = ?, token_id = ?, approved_by = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(encryptedToken, record.id, approvedBy, nowIso, id);
+
+    if (Number(res.changes) !== 1) {
+      this.revokeApiToken(record.id);
+      const latest = this.getPairingRequestInternal(id);
+      return {
+        ok: false,
+        reason: latest?.status === 'expired' ? 'expired' : 'not_pending',
+        status: latest?.status,
+      };
+    }
+
+    const updated = this.getPairingRequestInternal(id)!;
+    return {
+      ok: true,
+      pairing: this.toPublicPairing(updated),
+      token: record,
+    };
+  }
+
+  public denyPairingRequest(
+    id: string,
+    nowIso = new Date().toISOString()
+  ):
+    | { ok: true; pairing: PublicPairingRequest }
+    | { ok: false; reason: 'not_found' | 'expired' | 'not_pending'; status?: PairingStatus } {
+    this.expireStalePairings(nowIso);
+    const existing = this.getPairingRequestInternal(id);
+    if (!existing) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (existing.status === 'expired') {
+      return { ok: false, reason: 'expired', status: existing.status };
+    }
+    if (existing.status !== 'pending') {
+      return { ok: false, reason: 'not_pending', status: existing.status };
+    }
+
+    const res = this.db
+      .prepare(
+        `UPDATE pairing_requests
+         SET status = 'denied', encrypted_token = NULL, resolved_at = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(nowIso, id);
+
+    if (Number(res.changes) !== 1) {
+      const latest = this.getPairingRequestInternal(id);
+      return {
+        ok: false,
+        reason: latest?.status === 'expired' ? 'expired' : 'not_pending',
+        status: latest?.status,
+      };
+    }
+
+    const updated = this.getPairingRequestInternal(id)!;
+    return { ok: true, pairing: this.toPublicPairing(updated) };
+  }
+
+  public consumeApprovedPairingToken(
+    id: string,
+    nowIso = new Date().toISOString()
+  ): {
+    token: string;
+    token_id: string | null;
+    client_name: string;
+    scopes: TokenScope[];
+  } | null {
+    this.expireStalePairings(nowIso);
+    const existing = this.getPairingRequestInternal(id);
+    if (!existing || existing.status !== 'approved' || !existing.encrypted_token) {
+      return null;
+    }
+
+    const res = this.db
+      .prepare(
+        `UPDATE pairing_requests
+         SET status = 'consumed', encrypted_token = NULL, resolved_at = ?
+         WHERE id = ? AND status = 'approved'`
+      )
+      .run(nowIso, id);
+
+    if (Number(res.changes) !== 1) {
+      return null;
+    }
+
+    const token = decryptSecret(existing.encrypted_token);
+    return {
+      token,
+      token_id: existing.token_id,
+      client_name: existing.client_name,
+      scopes: JSON.parse(existing.requested_scopes) as TokenScope[],
+    };
   }
 
   // ---------- Audit Logs ----------

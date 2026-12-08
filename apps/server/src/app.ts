@@ -4,7 +4,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import helmet from 'helmet';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isLoopbackAddress, resolveAuthFromHeaders } from './auth/middleware.js';
-import { resolveDbPath } from './config/env.js';
+import { resolveDbPath, serverAllowsLocalPathAttachments } from './config/env.js';
 import { OuranaMailDB } from './db/database.js';
 import { ImapSmtpMailEngine, MailEngine } from './mail/engine.js';
 import { createOuranaMailMcpServer } from './mcp/server.js';
@@ -48,6 +48,7 @@ export function createApp(options?: {
   mailEngine?: MailEngine;
   adminToken?: string;
   nodeEnv?: string;
+  host?: string;
   publicUrl?: string;
   schedulerIntervalMs?: number;
   webDistPath?: string;
@@ -149,6 +150,7 @@ export function createApp(options?: {
       scheduler,
       adminToken: options?.adminToken,
       nodeEnv: options?.nodeEnv,
+      host: options?.host,
       publicUrl: options?.publicUrl,
       system: options?.system,
     })
@@ -175,6 +177,10 @@ export function createApp(options?: {
       }
 
       const isLocalTransport =
+        serverAllowsLocalPathAttachments({
+          nodeEnv: options?.nodeEnv,
+          host: options?.host,
+        }) &&
         isLoopbackAddress(req.socket?.remoteAddress) &&
         !req.headers['x-forwarded-for'] &&
         !req.headers.forwarded;

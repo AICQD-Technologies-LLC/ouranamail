@@ -54,6 +54,63 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   '.kube',
   '.docker',
   '.azure',
+  '.git',
+  '.gcloud',
+  '.claude',
+  '.codex',
+  '.gemini',
+  '.cursor',
+  '.mozilla',
+  '.password-store',
+  'keychains',
+  '1password',
+  'bitwarden',
+]);
+
+const SENSITIVE_DIR_SEQUENCES: ReadonlyArray<readonly string[]> = [
+  // Browser profiles — Windows
+  ['appdata', 'local', 'google', 'chrome', 'user data'],
+  ['appdata', 'local', 'microsoft', 'edge', 'user data'],
+  ['appdata', 'local', 'bravesoftware', 'brave-browser', 'user data'],
+  ['appdata', 'local', 'chromium', 'user data'],
+  ['appdata', 'roaming', 'opera software'],
+  ['appdata', 'roaming', 'mozilla', 'firefox'],
+  // Browser profiles — macOS
+  ['library', 'application support', 'google', 'chrome'],
+  ['library', 'application support', 'microsoft edge'],
+  ['library', 'application support', 'bravesoftware'],
+  ['library', 'application support', 'firefox'],
+  ['library', 'safari'],
+  ['library', 'cookies'],
+  // Browser profiles — Linux
+  ['.config', 'google-chrome'],
+  ['.config', 'chromium'],
+  ['.config', 'microsoft-edge'],
+  ['.config', 'bravesoftware'],
+  // OS credential stores
+  ['appdata', 'roaming', 'microsoft', 'credentials'],
+  ['appdata', 'local', 'microsoft', 'credentials'],
+  ['appdata', 'roaming', 'microsoft', 'protect'],
+  ['library', 'keychains'],
+  // CLI tokens
+  ['.config', 'gh'],
+  ['.config', 'gcloud'],
+  ['.config', 'hub'],
+  ['.config', 'op'],
+];
+
+const SENSITIVE_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+  '.ppk',
+  '.ovpn',
+  '.gpg',
+  '.pgp',
 ]);
 
 const SENSITIVE_BASENAMES = new Set([
@@ -69,6 +126,39 @@ const SENSITIVE_BASENAMES = new Set([
   'ouranamail.db',
   'ouranamail.db-wal',
   'ouranamail.db-shm',
+  '.git-credentials',
+  '.gitconfig',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.pypirc',
+  '.netrc',
+  '_netrc',
+  '.pgpass',
+  '.my.cnf',
+  '.htpasswd',
+  '.vault-token',
+  '.bash_history',
+  '.zsh_history',
+  '.python_history',
+  '.psql_history',
+  '.mysql_history',
+  'credentials',
+  'credentials.json',
+  'client_secret.json',
+  'service-account.json',
+  'terraform.tfstate',
+  'terraform.tfstate.backup',
+  'login data',
+  'cookies',
+  'web data',
+  'local state',
+  'key4.db',
+  'key3.db',
+  'logins.json',
+  'cookies.sqlite',
+  'signons.sqlite',
+  'cert9.db',
 ]);
 
 export class AttachmentError extends Error {
@@ -183,26 +273,76 @@ export function inferContentType(filename: string, explicit?: string): string {
   return EXT_TO_MIME[ext] ?? 'application/octet-stream';
 }
 
-export function isPathInsideDir(targetRealPath: string, dirRealPath: string): boolean {
-  const normTarget =
-    process.platform === 'win32' ? targetRealPath.toLowerCase() : targetRealPath;
-  const normDir = process.platform === 'win32' ? dirRealPath.toLowerCase() : dirRealPath;
+export function extractBasename(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]+/).filter(Boolean);
+  return (parts[parts.length - 1] ?? rawPath).trim() || 'file';
+}
+
+export function splitNormalizedSegments(rawPath: string): string[] {
+  return rawPath
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((s) => s.toLowerCase());
+}
+
+export function hasConsecutiveSegments(
+  segments: readonly string[],
+  sequence: readonly string[]
+): boolean {
+  if (sequence.length === 0 || sequence.length > segments.length) return false;
+  outer: for (let i = 0; i <= segments.length - sequence.length; i++) {
+    for (let j = 0; j < sequence.length; j++) {
+      if (segments[i + j] !== sequence[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function isPathInsideDir(
+  targetRealPath: string,
+  dirRealPath: string,
+  caseInsensitive = process.platform === 'win32'
+): boolean {
+  const normTarget = caseInsensitive
+    ? targetRealPath.replace(/\\/g, '/').toLowerCase()
+    : targetRealPath;
+  const normDir = caseInsensitive
+    ? dirRealPath.replace(/\\/g, '/').toLowerCase()
+    : dirRealPath;
+  if (caseInsensitive) {
+    const cleanDir = normDir.replace(/\/+$/, '');
+    const cleanTarget = normTarget.replace(/\/+$/, '');
+    return cleanTarget === cleanDir || cleanTarget.startsWith(`${cleanDir}/`);
+  }
   const rel = path.relative(normDir, normTarget);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function isSensitiveRealPath(
+export function isSensitiveRealPath(
   realPath: string,
-  blockedDirs: Array<string | null | undefined>
+  blockedDirs: Array<string | null | undefined> = []
 ): boolean {
-  const base = path.basename(realPath).toLowerCase();
+  const segments = splitNormalizedSegments(realPath);
+  const base = segments[segments.length - 1] ?? '';
+
   if (SENSITIVE_BASENAMES.has(base) || base.startsWith('.env.')) {
     return true;
   }
 
-  const segments = realPath.split(/[\\/]+/).map((s) => s.toLowerCase());
+  const ext = path.extname(base).toLowerCase();
+  if (ext && SENSITIVE_EXTENSIONS.has(ext)) {
+    return true;
+  }
+
   for (const seg of segments) {
     if (SENSITIVE_DIR_SEGMENTS.has(seg)) {
+      return true;
+    }
+  }
+
+  for (const seq of SENSITIVE_DIR_SEQUENCES) {
+    if (hasConsecutiveSegments(segments, seq)) {
       return true;
     }
   }
@@ -211,12 +351,12 @@ function isSensitiveRealPath(
     if (!dir) continue;
     try {
       const realDir = fs.realpathSync(dir);
-      if (isPathInsideDir(realPath, realDir)) {
+      if (isPathInsideDir(realPath, realDir, true)) {
         return true;
       }
     } catch {
       const resolvedDir = path.resolve(dir);
-      if (isPathInsideDir(realPath, resolvedDir)) {
+      if (isPathInsideDir(realPath, resolvedDir, true)) {
         return true;
       }
     }
@@ -269,33 +409,34 @@ export function prepareAttachments(
       if (!options.isLocalRequest && allowedRoots.length === 0) {
         throw new AttachmentError(
           403,
-          'Local file path attachments are restricted to local/loopback requests. Provide content_base64 instead.'
+          'Local file path attachments are disabled on remote/production servers unless OURANAMAIL_ATTACHMENT_ROOTS is configured. Provide content_base64 instead.'
         );
       }
 
       const requestedPath = input.path.trim();
+      const displayBase = extractBasename(requestedPath);
       let realPath: string;
       try {
         realPath = fs.realpathSync(requestedPath);
       } catch {
-        throw new AttachmentError(400, `Attachment file not found: '${requestedPath}'.`);
+        throw new AttachmentError(400, `Attachment file not found: '${displayBase}'.`);
       }
 
       let stat: fs.Stats;
       try {
         stat = fs.statSync(realPath);
       } catch {
-        throw new AttachmentError(400, `Cannot inspect attachment file: '${requestedPath}'.`);
+        throw new AttachmentError(400, `Cannot inspect attachment file: '${displayBase}'.`);
       }
 
       if (!stat.isFile()) {
-        throw new AttachmentError(400, `Attachment path is not a regular file: '${requestedPath}'.`);
+        throw new AttachmentError(400, `Attachment path is not a regular file: '${displayBase}'.`);
       }
 
       if (isSensitiveRealPath(realPath, blockedDirs)) {
         throw new AttachmentError(
           403,
-          `Refusing to attach sensitive or internal file: '${path.basename(realPath)}'.`
+          `Refusing to attach sensitive or internal file: '${displayBase}'.`
         );
       }
 
@@ -315,7 +456,7 @@ export function prepareAttachments(
         if (!insideAllowed) {
           throw new AttachmentError(
             403,
-            `Attachment path '${requestedPath}' is outside OURANAMAIL_ATTACHMENT_ROOTS.`
+            `Attachment '${displayBase}' is outside OURANAMAIL_ATTACHMENT_ROOTS.`
           );
         }
       }
@@ -323,7 +464,7 @@ export function prepareAttachments(
       if (stat.size > maxAttachmentBytes) {
         throw new AttachmentError(
           413,
-          `Attachment '${path.basename(realPath)}' (${stat.size} bytes) exceeds maximum size of ${maxAttachmentBytes} bytes.`
+          `Attachment '${displayBase}' (${stat.size} bytes) exceeds maximum size of ${maxAttachmentBytes} bytes.`
         );
       }
 
@@ -335,7 +476,7 @@ export function prepareAttachments(
       }
 
       buffer = fs.readFileSync(realPath);
-      rawFilename = input.filename?.trim() || path.basename(realPath);
+      rawFilename = input.filename?.trim() || extractBasename(realPath);
     } else if (input.content_base64 && input.content_base64.trim().length > 0) {
       buffer = decodeStrictBase64(input.content_base64);
       if (buffer.length > maxAttachmentBytes) {

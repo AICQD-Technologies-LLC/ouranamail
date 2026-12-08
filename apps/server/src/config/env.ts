@@ -112,3 +112,24 @@ export function buildOutboxReviewUrl(
   const view = getOutboxViewForStatus(status);
   return `${cleanBase}/?view=${encodeURIComponent(view)}&outbox=${encodeURIComponent(outboxId)}`;
 }
+
+const LOOPBACK_BIND_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+
+/**
+ * Returns false on production or non-loopback servers so plain reverse-proxy
+ * setups (e.g. nginx proxy_pass without forwarding headers) cannot treat
+ * remote HTTP requests as local for filesystem `path` attachments.
+ */
+export function serverAllowsLocalPathAttachments(opts?: {
+  nodeEnv?: string;
+  host?: string;
+}): boolean {
+  const nodeEnv = (opts?.nodeEnv ?? process.env.NODE_ENV ?? '').trim().toLowerCase();
+  if (nodeEnv === 'production') {
+    return false;
+  }
+  const host = (opts?.host ?? process.env.OURANAMAIL_HOST ?? '127.0.0.1')
+    .trim()
+    .toLowerCase();
+  return LOOPBACK_BIND_HOSTS.has(host);
+}

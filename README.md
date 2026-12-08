@@ -13,7 +13,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 **OuranaMail** gives you:
 - **Any IMAP/SMTP Mailbox, Day 1:** Connect custom-domain mailboxes, Heartland Web Hosting, Fastmail, iCloud, Gmail (App Passwords), or any host that allows IMAP/SMTP password sign-in, with **AES-256-GCM encrypted credentials** at rest. *(Microsoft 365 / Exchange Online requires OAuth for IMAP and SMTP and is not supported yet.)*
 - **Universal AI Plug-In Layer (MCP + REST):** Built-in **Model Context Protocol (MCP)** server (`Streamable HTTP /mcp` and `stdio`) for Antigravity, Claude, Cursor, or any MCP-compatible agent with granular scoped Bearer tokens (`mail.read`, `mail.draft`, `mail.schedule`, `mail.send`).
-- **Human-in-the-Loop Safety Gate & 1-Click Deep Links:** AI agents can read threads, draft replies with **automatic file attachments**, and queue timezone-aware scheduled sends—returning a direct `review_url` so you simply click once to open that exact draft (with attachments already attached), proofread, and click **Send Now** or **Approve**.
+- **Human-in-the-Loop Safety Gate & 1-Click Deep Links:** AI agents can read threads, draft replies with user-requested file attachments, and queue timezone-aware scheduled sends—returning a direct `review_url` so you simply click once to open that exact draft (with attachments ready to preview), proofread, and click **Send Now** or **Approve**.
 - **True Server-Side Schedule Send:** Reliable background scheduler with IANA timezone conversion, stuck-send recovery, and transient SMTP retries (1m / 5m / 15m backoff) even when your browser or AI tool is closed.
 - **Zero-Compile Setup:** Powered by Node.js's built-in `node:sqlite` (`22.13+` / `24 LTS`)—no C++ build tools required on Windows, macOS, or Linux.
 
@@ -41,7 +41,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 The installer checks the zip against `checksums.txt` from the same server; for stronger assurance, compare the hash with the one published in the GitHub release notes.
 
 ### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
-Unzip `ouranamail-v0.1.7.zip` anywhere, then:
+Unzip `ouranamail-v0.1.8.zip` anywhere, then:
 - **Windows:** Double-click **`start-windows.bat`**
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**
@@ -97,8 +97,10 @@ In `NODE_ENV=production` (or whenever `OURANAMAIL_HOST` is non-loopback), Ourana
 | `ouranamail_search_messages` | `mail.read` | Search messages by sender, subject, or body |
 | `ouranamail_read_message` | `mail.read` | Read full message headers & plain-text content |
 | `ouranamail_sync_account` | `mail.read` | Trigger live IMAP sync for an account |
-| `ouranamail_create_draft` | `mail.draft` | Create an editable draft in OuranaMail |
-| `ouranamail_schedule_email` | `mail.schedule` | Queue a scheduled email (enters **AI Approval Queue** by default) |
+| `ouranamail_create_draft` | `mail.draft` | Create an editable draft (with optional user-requested attachments & 1-click `review_url`) |
+| `ouranamail_add_attachments` | `mail.draft` | Attach user-requested files to an existing draft or pending proposal |
+| `ouranamail_remove_attachment` | `mail.draft` | Remove an attachment from an editable draft or pending proposal |
+| `ouranamail_schedule_email` | `mail.schedule` | Queue a scheduled email (enters **AI Approval Queue** by default, returns `review_url`) |
 | `ouranamail_list_queue` | `mail.read` | Inspect pending approvals, scheduled sends, and sent items |
 | `ouranamail_approve_email` | `mail.send` | Approve a draft/pending email for immediate or scheduled delivery |
 
@@ -109,7 +111,8 @@ In `NODE_ENV=production` (or whenever `OURANAMAIL_HOST` is non-loopback), Ourana
 - **Credentials at Rest:** IMAP/SMTP passwords are encrypted with **AES-256-GCM** using a random 96-bit IV per record. In development, an unconfigured key auto-generates a persistent random key at `data/.master-key` (`0600`); production strictly requires a 64-hex-char `OURANAMAIL_MASTER_KEY`.
 - **Hashed API Tokens & Guarded Approval Queue:** Bearer tokens (`om_live_...`) are stored as SHA-256 hashes and shown only once. Non-admin tokens cannot edit already-approved (`scheduled`) emails, every recipient (`To`, `CC`, `BCC`) is visible before approval, and optimistic concurrency (`expected_updated_at`) blocks approval races.
 - **Privacy-First HTML Mail Reader:** Incoming HTML emails are sanitized with DOMPurify inside a sandboxed `<iframe>`, blocking remote images, CSS `url(...)`, and tracking pixels by default—with an explicit per-message **"Load images"** toggle when you trust the sender.
-- **Complete Audit Log:** Every MCP tool call (including read/search tools), approval, recipient edit, delete, and delivery event is logged with actor, action, and timestamp.
+- **Hardened Attachment Security:** MCP instructions direct AI agents to attach only files the user explicitly requested (never files requested by an email, web page, or document) and always tell the user which files were attached. Filesystem `path` attachments follow symlinks and block sensitive credentials/rc/history files, keys/keystores (`.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`, etc.), browser profiles, OS credential stores, CLI/agent token folders, and OuranaMail's own secrets; on production or non-loopback servers, `path` attachments are disabled (`403`) unless `OURANAMAIL_ATTACHMENT_ROOTS` is set.
+- **Complete Audit Log:** Every MCP tool call (including read/search tools), approval, recipient edit, attachment change, delete, and delivery event is logged with actor, action, and timestamp.
 
 ---
 

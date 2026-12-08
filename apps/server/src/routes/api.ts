@@ -26,6 +26,7 @@ import {
   getRepoRoot,
   getServerVersion,
   resolvePublicBaseUrl,
+  serverAllowsLocalPathAttachments,
 } from '../config/env.js';
 import {
   AutostartStatus,
@@ -72,7 +73,11 @@ const CreateAccountSchema = z.object({
   password: z.string().min(1),
 });
 
-function isDirectLocalHttpRequest(req: Request): boolean {
+function isDirectLocalHttpRequest(
+  req: Request,
+  serverOpts?: { nodeEnv?: string; host?: string }
+): boolean {
+  if (!serverAllowsLocalPathAttachments(serverOpts)) return false;
   if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
   if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
   return true;
@@ -147,10 +152,11 @@ export function createApiRouter(deps: {
   scheduler: ScheduleSendWorker;
   adminToken?: string;
   nodeEnv?: string;
+  host?: string;
   publicUrl?: string;
   system?: Partial<SystemControls>;
 }): Router {
-  const { db, mailEngine, scheduler, adminToken, nodeEnv } = deps;
+  const { db, mailEngine, scheduler, adminToken, nodeEnv, host } = deps;
   const publicBaseUrl = resolvePublicBaseUrl(deps.publicUrl);
   const instanceNonce =
     deps.system?.instanceNonce ||
@@ -410,7 +416,7 @@ export function createApiRouter(deps: {
       if (data.attachments.length > 0) {
         try {
           preparedAttachments = prepareAttachments(data.attachments, {
-            isLocalRequest: isDirectLocalHttpRequest(req),
+            isLocalRequest: isDirectLocalHttpRequest(req, { nodeEnv, host }),
             blockedDirs: [db.getDbDir(), db.getAttachmentsDir()],
           });
         } catch (err) {
@@ -783,7 +789,7 @@ export function createApiRouter(deps: {
     let prepared: PreparedAttachment[];
     try {
       prepared = prepareAttachments(rawInputs, {
-        isLocalRequest: isDirectLocalHttpRequest(req),
+        isLocalRequest: isDirectLocalHttpRequest(req, { nodeEnv, host }),
         blockedDirs: [db.getDbDir(), db.getAttachmentsDir()],
         existingCount: existing.attachments.length,
         existingTotalBytes,

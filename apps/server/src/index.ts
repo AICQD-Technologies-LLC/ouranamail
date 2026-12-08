@@ -43,6 +43,7 @@ const supervised = process.env.OURANAMAIL_SUPERVISED === '1';
 const { app, scheduler } = createApp({
   dbPath: resolveDbPath(),
   adminToken: resolvedAdmin.token,
+  host,
   webDistPath: path.resolve(__dirname, '../../web/dist'),
   system: {
     instanceNonce,

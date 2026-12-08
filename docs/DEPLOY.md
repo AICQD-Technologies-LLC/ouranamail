@@ -25,4 +25,9 @@ OURANAMAIL_SCHEDULER_INTERVAL_MS=15000
 ```bash
 docker compose up -d --build
 ```
-Mount a persistent volume to `/data` so your encrypted SQLite database and scheduled email queue survive restarts.
+Mount a persistent volume to `/data` so your encrypted SQLite database, scheduled email queue, and stored email attachments (`data/attachments/`) survive restarts. **Include `/data` in your regular backups** so pending scheduled emails and their attachment snapshots are preserved.
+
+## 4. Attachment Security on Self-Hosted Servers
+- Local filesystem `path` attachments are **disabled by default (`403`)** whenever `NODE_ENV=production` or `OURANAMAIL_HOST` is not a loopback address (`127.0.0.1`, `::1`, `localhost`), preventing plain reverse proxies (`nginx proxy_pass` without forwarding headers) from making remote HTTP requests look local.
+- To allow server-side `path` attachments in production, explicitly configure `OURANAMAIL_ATTACHMENT_ROOTS` (colon-separated on Linux/macOS, semicolon-separated on Windows); only files whose real path (after following symlinks) resolves inside those roots—and does not match the sensitive-file block list—are allowed.
+- Browser uploads and remote MCP `content_base64` attachments continue to work regardless of `OURANAMAIL_ATTACHMENT_ROOTS`.

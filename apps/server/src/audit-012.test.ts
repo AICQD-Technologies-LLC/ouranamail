@@ -548,7 +548,7 @@ describe('Audit 0.1.2 Fixes (Concurrency, Strict Timestamps, Past-Due, Retry Saf
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
       expect(health.version).toBe(serverPkg.version);
-      expect(health.version).toBe('0.1.7');
+      expect(health.version).toBe('0.1.8');
 
       const initRes = await fetch(`${baseUrl}/mcp`, {
         method: 'POST',

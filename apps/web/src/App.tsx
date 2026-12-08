@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import {
   Inbox,
@@ -22,11 +22,18 @@ import {
   ImageOff,
   Eye,
   AlertTriangle,
+  Paperclip,
+  FileText,
+  Download,
+  ExternalLink,
+  X,
 } from 'lucide-react';
 import {
   api,
   ApiError,
   clearStoredAdminToken,
+  fileToBase64Attachment,
+  formatFileSize,
   getStoredAdminToken,
   setStoredAdminToken,
 } from './lib/api';
@@ -41,6 +48,7 @@ import {
   AuditLogRecord,
   HealthInfo,
   MessageRecord,
+  OutboxAttachment,
   OutboxRecord,
   PublicAccount,
   PublicApiToken,
@@ -50,6 +58,57 @@ import { ComposerModal } from './components/ComposerModal';
 import { TokensPanel } from './components/TokensPanel';
 
 type NavView = 'inbox' | 'approvals' | 'scheduled' | 'drafts' | 'sent' | 'tokens';
+
+const VALID_NAV_VIEWS = new Set<NavView>([
+  'inbox',
+  'approvals',
+  'scheduled',
+  'drafts',
+  'sent',
+  'tokens',
+]);
+
+function navViewForOutboxStatus(status: OutboxRecord['status']): NavView {
+  if (status === 'draft') return 'drafts';
+  if (status === 'pending_approval') return 'approvals';
+  if (status === 'scheduled' || status === 'sending') return 'scheduled';
+  return 'sent';
+}
+
+function parseInitialDeepLink(): { view: NavView; outboxId: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawView = (params.get('view') || '').trim().toLowerCase() as NavView;
+    const rawOutbox = (params.get('outbox') || '').trim() || null;
+    const view: NavView = VALID_NAV_VIEWS.has(rawView)
+      ? rawView
+      : rawOutbox
+      ? 'drafts'
+      : 'inbox';
+    return { view, outboxId: rawOutbox };
+  } catch {
+    return { view: 'inbox', outboxId: null };
+  }
+}
+
+function syncBrowserDeepLink(view: NavView, outboxId: string | null): void {
+  try {
+    const params = new URLSearchParams();
+    if (view !== 'inbox' || outboxId) {
+      params.set('view', view);
+    }
+    if (outboxId && view !== 'inbox' && view !== 'tokens') {
+      params.set('outbox', outboxId);
+    }
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  } catch {
+    // Ignore history API errors
+  }
+}
 
 const REMOTE_CSS_URL_REGEX = /url\(\s*['"]?\s*(?:https?:)?\/\/[^)]*\)/gi;
 const REMOTE_URL_REGEX = /^(https?:)?\/\//i;
@@ -159,18 +218,24 @@ export function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
+  const initialDeepLink = useMemo(() => parseInitialDeepLink(), []);
+  const pendingDeepLinkOutboxIdRef = useRef<string | null>(initialDeepLink.outboxId);
+
   const [accounts, setAccounts] = useState<PublicAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
-  const [view, setView] = useState<NavView>('inbox');
+  const [view, setView] = useState<NavView>(initialDeepLink.view);
 
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [outbox, setOutbox] = useState<OutboxRecord[]>([]);
+  const [outboxLoaded, setOutboxLoaded] = useState(false);
   const [tokens, setTokens] = useState<PublicApiToken[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
 
   const [search, setSearch] = useState('');
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
-  const [selectedOutboxId, setSelectedOutboxId] = useState<string | null>(null);
+  const [selectedOutboxId, setSelectedOutboxId] = useState<string | null>(
+    initialDeepLink.outboxId
+  );
   const [loadRemoteImages, setLoadRemoteImages] = useState(false);
 
   // Editable state for ALL outbox fields (To, CC, BCC, Subject, Body)
@@ -198,6 +263,8 @@ export function App() {
 
   const [syncing, setSyncing] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const outboxFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const flash = (msg: string) => {
     setBanner(msg);
@@ -234,6 +301,7 @@ export function App() {
       setAccounts(accRes.accounts);
       setMessages(msgRes.messages);
       setOutbox(outRes.items);
+      setOutboxLoaded(true);
       setTokens(tokRes.tokens);
       setAuditLogs(audRes.logs);
     } catch (err) {
@@ -246,6 +314,32 @@ export function App() {
     consumeHashAdminToken();
     void refreshAll();
   }, [selectedAccountId]);
+
+  // Resolve 1-click ?outbox=<id> deep links once outbox data loads (even across login)
+  useEffect(() => {
+    if (!outboxLoaded || needsLogin) return;
+    const targetId = pendingDeepLinkOutboxIdRef.current;
+    if (!targetId) return;
+    pendingDeepLinkOutboxIdRef.current = null;
+
+    const match = outbox.find((item) => item.id === targetId);
+    if (match) {
+      const targetView = navViewForOutboxStatus(match.status);
+      setView(targetView);
+      setSelectedOutboxId(match.id);
+      syncBrowserDeepLink(targetView, match.id);
+    } else {
+      flash(`Outbox item '${targetId}' was not found (it may have been deleted).`);
+      setSelectedOutboxId(null);
+      syncBrowserDeepLink(view, null);
+    }
+  }, [outboxLoaded, needsLogin, outbox]);
+
+  // Keep browser URL cleanly synced when switching tabs/items after initial load
+  useEffect(() => {
+    if (needsLogin || pendingDeepLinkOutboxIdRef.current) return;
+    syncBrowserDeepLink(view, selectedOutboxId);
+  }, [view, selectedOutboxId, needsLogin]);
 
   // Auto-refresh outbox every 20s while any item is scheduled or sending
   const hasActiveScheduled = useMemo(
@@ -360,7 +454,14 @@ export function App() {
       setApproveTimezone(tz);
       setApproveLocalTime(nextMorningInZone(tz, 8, 30));
     }
-  }, [selectedOutbox?.id, selectedOutbox?.updated_at]);
+  }, [
+    selectedOutbox?.id,
+    selectedOutbox?.to_addr,
+    selectedOutbox?.cc_addr,
+    selectedOutbox?.bcc_addr,
+    selectedOutbox?.subject,
+    selectedOutbox?.body_text,
+  ]);
 
   const approvePreview = useMemo(() => {
     try {
@@ -449,6 +550,77 @@ export function App() {
     } catch (err) {
       if (!handleAuthError(err)) {
         flash(err instanceof Error ? err.message : 'Failed to load demo');
+      }
+    }
+  };
+
+  const PREVIEWABLE_MIMES = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'text/plain',
+  ]);
+
+  const handleUploadOutboxAttachments = async (outboxId: string, files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setAttachmentBusy(true);
+    try {
+      const encoded = await Promise.all(
+        Array.from(files).map((file) => fileToBase64Attachment(file))
+      );
+      await api.addOutboxAttachments(outboxId, encoded);
+      flash(`Attached ${encoded.length} file(s).`);
+      await refreshAll();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        flash(err instanceof Error ? err.message : 'Failed to upload attachment');
+      }
+    } finally {
+      setAttachmentBusy(false);
+      if (outboxFileInputRef.current) outboxFileInputRef.current.value = '';
+    }
+  };
+
+  const handleRemoveOutboxAttachment = async (outboxId: string, att: OutboxAttachment) => {
+    setAttachmentBusy(true);
+    try {
+      await api.deleteOutboxAttachment(outboxId, att.id);
+      flash(`Removed attachment: ${att.filename}`);
+      await refreshAll();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        flash(err instanceof Error ? err.message : 'Failed to remove attachment');
+      }
+    } finally {
+      setAttachmentBusy(false);
+    }
+  };
+
+  const handleOpenOrDownloadAttachment = async (
+    outboxId: string,
+    att: OutboxAttachment,
+    preview: boolean
+  ) => {
+    try {
+      const blob = await api.fetchAttachmentBlob(outboxId, att.id, preview);
+      const blobUrl = URL.createObjectURL(blob);
+      if (preview) {
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      } else {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = att.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+      }
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        flash(err instanceof Error ? err.message : 'Failed to fetch attachment');
       }
     }
   };
@@ -781,6 +953,15 @@ export function App() {
                           To: {item.to_addr}
                         </span>
                         <div className="flex shrink-0 items-center gap-1">
+                          {(item.attachments?.length ?? 0) > 0 && (
+                            <span
+                              title={`${item.attachments!.length} attachment(s)`}
+                              className="inline-flex items-center gap-0.5 rounded-full bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300"
+                            >
+                              <Paperclip className="h-2.5 w-2.5" />
+                              {item.attachments!.length}
+                            </span>
+                          )}
                           {item.bcc_addr && item.bcc_addr.trim() !== '' && (
                             <span className="rounded-full bg-amber-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300">
                               BCC
@@ -1164,6 +1345,140 @@ export function App() {
                         onChange={(e) => setEditSubject(e.target.value)}
                         className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-indigo-500 disabled:opacity-60"
                       />
+                    </div>
+
+                    {/* Attachments Bar */}
+                    <div
+                      className={`rounded-xl border p-3.5 ${
+                        (selectedOutbox.attachments?.length ?? 0) > 0
+                          ? 'border-emerald-500/35 bg-emerald-500/5'
+                          : 'border-slate-800 bg-slate-900/60'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs">
+                          <Paperclip
+                            className={`h-3.5 w-3.5 ${
+                              (selectedOutbox.attachments?.length ?? 0) > 0
+                                ? 'text-emerald-400'
+                                : 'text-slate-400'
+                            }`}
+                          />
+                          <span className="font-semibold text-slate-200">
+                            Attachments ({selectedOutbox.attachments?.length ?? 0})
+                          </span>
+                          {(selectedOutbox.attachments?.length ?? 0) > 0 && (
+                            <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              {selectedOutbox.status === 'sent'
+                                ? 'Sent with email'
+                                : 'Attached automatically — ready to send'}
+                            </span>
+                          )}
+                        </div>
+                        {selectedOutbox.status !== 'sent' &&
+                          selectedOutbox.status !== 'sending' && (
+                            <>
+                              <input
+                                ref={outboxFileInputRef}
+                                type="file"
+                                multiple
+                                className="hidden"
+                                onChange={(e) =>
+                                  void handleUploadOutboxAttachments(
+                                    selectedOutbox.id,
+                                    e.target.files
+                                  )
+                                }
+                              />
+                              <button
+                                type="button"
+                                disabled={attachmentBusy}
+                                onClick={() => outboxFileInputRef.current?.click()}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-indigo-500 hover:text-white disabled:opacity-50"
+                              >
+                                <Paperclip className="h-3 w-3" />
+                                {attachmentBusy ? 'Updating...' : '+ Add File'}
+                              </button>
+                            </>
+                          )}
+                      </div>
+
+                      {(selectedOutbox.attachments?.length ?? 0) > 0 ? (
+                        <div className="mt-2.5 space-y-2">
+                          {selectedOutbox.attachments!.map((att) => (
+                            <div
+                              key={att.id}
+                              className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/90 px-3 py-2"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <FileText className="h-4 w-4 shrink-0 text-indigo-400" />
+                                <div className="min-w-0">
+                                  <div className="truncate text-xs font-medium text-white">
+                                    {att.filename}
+                                  </div>
+                                  <div className="text-[11px] text-slate-400">
+                                    {formatFileSize(att.size_bytes)} • {att.content_type}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {PREVIEWABLE_MIMES.has(att.content_type) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleOpenOrDownloadAttachment(
+                                        selectedOutbox.id,
+                                        att,
+                                        true
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:border-indigo-500 hover:bg-indigo-500/10"
+                                    title="Preview in new tab"
+                                  >
+                                    <ExternalLink className="h-3 w-3" /> Preview
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleOpenOrDownloadAttachment(
+                                      selectedOutbox.id,
+                                      att,
+                                      false
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                                  title="Download attachment"
+                                >
+                                  <Download className="h-3 w-3" /> Download
+                                </button>
+                                {selectedOutbox.status !== 'sent' &&
+                                  selectedOutbox.status !== 'sending' && (
+                                    <button
+                                      type="button"
+                                      disabled={attachmentBusy}
+                                      onClick={() =>
+                                        void handleRemoveOutboxAttachment(
+                                          selectedOutbox.id,
+                                          att
+                                        )
+                                      }
+                                      className="rounded-md p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
+                                      title="Remove attachment"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] text-slate-500">
+                          No files attached. AI agents connected via MCP can attach files
+                          automatically, or click &ldquo;+ Add File&rdquo; above.
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="mb-1 block text-xs text-slate-400">Body</label>

@@ -2,6 +2,7 @@ import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { decryptSecret } from '../crypto/secrets.js';
 import { OuranaMailDB } from '../db/database.js';
 import { AccountRecord, OutboxRecord } from '../types.js';
@@ -156,6 +157,15 @@ export class ImapSmtpMailEngine implements MailEngine {
     account: AccountRecord,
     item: OutboxRecord
   ): Promise<MailTransportResult> {
+    const storedAttachments = this.db.getOutboxAttachmentsInternal(item.id);
+    for (const att of storedAttachments) {
+      if (!fs.existsSync(att.storage_path)) {
+        throw new Error(
+          `Attachment '${att.filename}' (${att.id}) is missing from storage; email was not sent.`
+        );
+      }
+    }
+
     if (this.isMockAccount(account)) {
       return {
         messageId: `<mock-${crypto.randomUUID().slice(0, 12)}@ouranamail.local>`,
@@ -183,6 +193,14 @@ export class ImapSmtpMailEngine implements MailEngine {
         subject: item.subject,
         text: item.body_text,
         html: item.body_html || undefined,
+        attachments:
+          storedAttachments.length > 0
+            ? storedAttachments.map((att) => ({
+                filename: att.filename,
+                path: att.storage_path,
+                contentType: att.content_type,
+              }))
+            : undefined,
       });
 
       return { messageId: info.messageId };

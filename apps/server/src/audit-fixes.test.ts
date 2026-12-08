@@ -396,8 +396,8 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
       });
       expect(emptyScheduleRes.status).toBe(400);
 
-      // Offset timestamp 3 hours in the future:
-      // now = 2026-12-07T02:00:00.000Z; scheduled_for = 2026-12-06T23:00:00-06:00 (= 2026-12-07T05:00:00.000Z)
+      // Offset timestamp in the future (2099 so this test never bit-rots):
+      // scheduled_for = 2099-12-06T23:00:00-06:00 (= 2099-12-07T05:00:00.000Z)
       const offsetRes = await fetch(`${baseUrl}/api/outbox`, {
         method: 'POST',
         headers: {
@@ -410,7 +410,7 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
           subject: 'Offset 3h future',
           body_text: 'Should wait until 05:00Z',
           mode: 'schedule',
-          scheduled_for: '2026-12-06T23:00:00-06:00',
+          scheduled_for: '2099-12-06T23:00:00-06:00',
           timezone: 'America/Chicago',
         }),
       });
@@ -418,15 +418,15 @@ describe('Audit 2026-12 Security & Correctness Fixes', () => {
       const { item: offsetItem } = (await offsetRes.json()) as {
         item: { id: string; scheduled_for: string };
       };
-      expect(offsetItem.scheduled_for).toBe('2026-12-07T05:00:00.000Z');
+      expect(offsetItem.scheduled_for).toBe('2099-12-07T05:00:00.000Z');
 
       // Tick at 02:00Z (3h before 05:00Z) must NOT send it
-      const earlyTick = await instance.scheduler.tick('2026-12-07T02:00:00.000Z');
+      const earlyTick = await instance.scheduler.tick('2099-12-07T02:00:00.000Z');
       expect(earlyTick.sent).toBe(0);
       expect(instance.db.getOutboxItem(offsetItem.id)?.status).toBe('scheduled');
 
       // Tick at 05:01Z DOES send it
-      const dueTick = await instance.scheduler.tick('2026-12-07T05:01:00.000Z');
+      const dueTick = await instance.scheduler.tick('2099-12-07T05:01:00.000Z');
       expect(dueTick.sent).toBe(1);
       expect(instance.db.getOutboxItem(offsetItem.id)?.status).toBe('sent');
     });

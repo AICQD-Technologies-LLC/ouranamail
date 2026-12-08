@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import { OutboxStatus } from '../types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -57,4 +58,57 @@ export function resolveDbPath(
     return trimmed;
   }
   return path.resolve(repoRoot, trimmed);
+}
+
+/**
+ * Resolves the browser-clickable base URL for OuranaMail.
+ * Aligns default localhost URLs with the loopback bind host (e.g. 127.0.0.1) so deep links
+ * share localStorage admin auth with links opened by scripts/launch.mjs.
+ */
+export function resolvePublicBaseUrl(explicitPublicUrl?: string): string {
+  const configured = (explicitPublicUrl ?? process.env.OURANAMAIL_PUBLIC_URL ?? '').trim();
+  const host = (process.env.OURANAMAIL_HOST || '127.0.0.1').trim();
+  const port = Number(process.env.PORT || 4545);
+  const browseHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+
+  if (configured) {
+    try {
+      const u = new URL(configured);
+      if (
+        !explicitPublicUrl &&
+        u.hostname === 'localhost' &&
+        (browseHost === '127.0.0.1' || browseHost === '::1')
+      ) {
+        u.hostname = browseHost;
+        return u.origin;
+      }
+      return u.origin;
+    } catch {
+      // Fall through to host:port
+    }
+  }
+  return `http://${browseHost}:${port}`;
+}
+
+export function getOutboxViewForStatus(
+  status: OutboxStatus
+): 'drafts' | 'approvals' | 'scheduled' | 'sent' {
+  if (status === 'draft') return 'drafts';
+  if (status === 'pending_approval') return 'approvals';
+  if (status === 'scheduled' || status === 'sending') return 'scheduled';
+  return 'sent';
+}
+
+/**
+ * Builds a 1-click Web UI deep link that opens OuranaMail directly to the given draft/outbox item.
+ * Never embeds admin tokens in the URL.
+ */
+export function buildOutboxReviewUrl(
+  baseUrl: string,
+  outboxId: string,
+  status: OutboxStatus
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const view = getOutboxViewForStatus(status);
+  return `${cleanBase}/?view=${encodeURIComponent(view)}&outbox=${encodeURIComponent(outboxId)}`;
 }

@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
-import { X, Send, Clock, Save, AlertTriangle } from 'lucide-react';
-import { api } from '../lib/api';
+import { useMemo, useRef, useState } from 'react';
+import { X, Send, Clock, Save, AlertTriangle, Paperclip, FileText } from 'lucide-react';
+import { api, fileToBase64Attachment, formatFileSize } from '../lib/api';
 import {
   COMMON_TIMEZONES,
   formatLocalTimePreview,
@@ -46,6 +46,21 @@ export function ComposerModal({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [stagedFiles, setStagedFiles] = useState<File[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleFilesSelected = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setStagedFiles((prev) => {
+      const next = [...prev];
+      for (const f of Array.from(files)) {
+        if (next.length >= 10) break;
+        next.push(f);
+      }
+      return next;
+    });
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
 
   const timezoneOptions = useMemo(() => {
     const exists = COMMON_TIMEZONES.some((z) => z.id === timezone);
@@ -88,6 +103,10 @@ export function ComposerModal({
       if (mode === 'schedule') {
         scheduledIso = zonedWallTimeToUtcIsoWithInfo(scheduleLocal, timezone).utcIso;
       }
+      const attachments =
+        stagedFiles.length > 0
+          ? await Promise.all(stagedFiles.map((f) => fileToBase64Attachment(f)))
+          : undefined;
       await api.createOutbox({
         account_id: accountId,
         to_addr: toAddr,
@@ -98,6 +117,7 @@ export function ComposerModal({
         mode,
         scheduled_for: scheduledIso,
         timezone,
+        attachments,
       });
       onDone();
       onClose();
@@ -110,8 +130,8 @@ export function ComposerModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="flex w-full max-w-2xl flex-col rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
+      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-6 py-4">
           <h2 className="text-base font-semibold text-white">New Email</h2>
           <button
             onClick={onClose}
@@ -121,7 +141,7 @@ export function ComposerModal({
           </button>
         </div>
 
-        <div className="space-y-3 p-6">
+        <div className="space-y-3 overflow-y-auto p-6">
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-3">
               <label className="mb-1 block text-xs font-medium text-slate-400">From</label>
@@ -174,6 +194,55 @@ export function ComposerModal({
               placeholder="Subject line"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
             />
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <Paperclip className="h-3.5 w-3.5 text-indigo-400" />
+                Attachments {stagedFiles.length > 0 ? `(${stagedFiles.length})` : ''}
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => handleFilesSelected(e.target.files)}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-indigo-500 hover:text-white"
+              >
+                <Paperclip className="h-3 w-3" /> Attach Files
+              </button>
+            </div>
+            {stagedFiles.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                {stagedFiles.map((file, idx) => (
+                  <span
+                    key={`${file.name}-${file.size}-${idx}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-xs text-indigo-100"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                    <span className="max-w-[200px] truncate">{file.name}</span>
+                    <span className="text-[11px] text-slate-400">
+                      ({formatFileSize(file.size)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStagedFiles((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                      title="Remove attachment"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           <div>

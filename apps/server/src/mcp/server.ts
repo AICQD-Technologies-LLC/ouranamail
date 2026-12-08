@@ -1,7 +1,18 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AuthContext } from '../auth/middleware.js';
-import { getServerVersion } from '../config/env.js';
+import {
+  AttachmentError,
+  AttachmentInputSchema,
+  MAX_ATTACHMENTS_PER_EMAIL,
+  prepareAttachments,
+  PreparedAttachment,
+} from '../attachments/store.js';
+import {
+  buildOutboxReviewUrl,
+  getServerVersion,
+  resolvePublicBaseUrl,
+} from '../config/env.js';
 import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
@@ -32,18 +43,93 @@ function textResult(data: unknown) {
   };
 }
 
+const McpAttachmentParamSchema = z
+  .array(
+    z.object({
+      path: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          'Absolute local file path on the machine running OuranaMail (preferred for local agents; ignored/blocked for remote non-loopback requests unless OURANAMAIL_ATTACHMENT_ROOTS is set).'
+        ),
+      filename: z
+        .string()
+        .min(1)
+        .max(255)
+        .optional()
+        .describe(
+          'Display filename for the attachment (optional when `path` is provided; required when `content_base64` is provided).'
+        ),
+      content_base64: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Base64-encoded file bytes (use when attaching from a remote client or in-memory buffer).'),
+      content_type: z
+        .string()
+        .min(1)
+        .max(160)
+        .optional()
+        .describe('Optional MIME type (auto-detected from filename if omitted, e.g. application/pdf).'),
+    })
+  )
+  .max(MAX_ATTACHMENTS_PER_EMAIL)
+  .optional()
+  .default([])
+  .describe(
+    'Optional file attachments to automatically attach to the email (each item must specify either `path` or `content_base64` + `filename`).'
+  );
+
+function validateAndPrepareMcpAttachments(
+  rawAttachments: unknown[],
+  opts: {
+    db: OuranaMailDB;
+    isLocalTransport: boolean;
+    existingCount?: number;
+    existingTotalBytes?: number;
+  }
+): PreparedAttachment[] {
+  if (!rawAttachments || rawAttachments.length === 0) return [];
+  const validated = z.array(AttachmentInputSchema).parse(rawAttachments);
+  try {
+    return prepareAttachments(validated, {
+      isLocalRequest: opts.isLocalTransport,
+      blockedDirs: [opts.db.getDbDir(), opts.db.getAttachmentsDir()],
+      existingCount: opts.existingCount,
+      existingTotalBytes: opts.existingTotalBytes,
+    });
+  } catch (err) {
+    if (err instanceof AttachmentError) {
+      throw new Error(`${err.status} Attachment Error: ${err.message}`);
+    }
+    throw err;
+  }
+}
+
 export function createOuranaMailMcpServer(deps: {
   db: OuranaMailDB;
   mailEngine: MailEngine;
   scheduler: ScheduleSendWorker;
   auth: AuthContext;
+  isLocalTransport?: boolean;
+  publicUrl?: string;
 }): McpServer {
   const { db, mailEngine, scheduler, auth } = deps;
+  const isLocalTransport = deps.isLocalTransport ?? false;
+  const baseUrl = resolvePublicBaseUrl(deps.publicUrl);
 
-  const server = new McpServer({
-    name: 'ouranamail',
-    version: getServerVersion(),
-  });
+  const server = new McpServer(
+    {
+      name: 'ouranamail',
+      version: getServerVersion(),
+    },
+    {
+      instructions:
+        'OuranaMail is a local/self-hosted AI email client with Human-in-the-Loop review. ' +
+        'Whenever you prepare a draft or schedule an email: (1) automatically attach all referenced files using the `attachments` parameter so the user never has to attach them manually, and (2) ALWAYS include the returned `review_url` as a clickable link in your message to the user so they can click once to open that exact draft in OuranaMail, proofread, and hit Send.',
+    }
+  );
 
   server.tool(
     'ouranamail_list_accounts',
@@ -195,7 +281,7 @@ export function createOuranaMailMcpServer(deps: {
 
   server.tool(
     'ouranamail_create_draft',
-    'Create an editable draft email inside OuranaMail (does not send).',
+    'Create an editable draft email inside OuranaMail with optional file attachments automatically attached (does not send). Returns a 1-click `review_url` that opens this exact draft in OuranaMail — ALWAYS present `review_url` as a clickable link to the user so they only need to proofread and hit Send.',
     {
       account_id: z.string().min(1),
       to: z.string().min(3),
@@ -204,6 +290,7 @@ export function createOuranaMailMcpServer(deps: {
       subject: z.string().min(1),
       body_text: z.string().min(1),
       timezone: z.string().optional().default(DEFAULT_TIMEZONE),
+      attachments: McpAttachmentParamSchema,
     },
     async (args) => {
       assertScope(auth, 'mail.draft');
@@ -212,6 +299,12 @@ export function createOuranaMailMcpServer(deps: {
       }
       const account = db.getAccountInternal(args.account_id);
       if (!account) throw new Error(`Account '${args.account_id}' not found.`);
+
+      const preparedAttachments = validateAndPrepareMcpAttachments(args.attachments, {
+        db,
+        isLocalTransport,
+      });
+
       const item = db.createOutboxItem({
         account_id: args.account_id,
         to_addr: args.to,
@@ -222,21 +315,149 @@ export function createOuranaMailMcpServer(deps: {
         status: 'draft',
         timezone: args.timezone,
         created_by: auth.actor,
+        attachments: preparedAttachments,
       });
+      const attNote =
+        item.attachments.length > 0
+          ? ` [${item.attachments.length} attachment(s): ${item.attachments.map((a) => a.filename).join(', ')}]`
+          : '';
       db.logAudit({
         actor: auth.actor,
         action: 'outbox.create_draft',
         target_type: 'outbox',
         target_id: item.id,
-        details: `Draft to ${args.to}: ${args.subject}`,
+        details: `Draft to ${args.to}: ${args.subject}${attNote}`,
       });
-      return textResult({ draft: item });
+      const reviewUrl = buildOutboxReviewUrl(baseUrl, item.id, item.status);
+      return textResult({
+        draft: item,
+        review_url: reviewUrl,
+        note: `Draft saved${item.attachments.length > 0 ? ` with ${item.attachments.length} attachment(s)` : ''}. Give the user this clickable link to open the draft directly, proofread, and hit Send: ${reviewUrl}`,
+      });
+    }
+  );
+
+  server.tool(
+    'ouranamail_add_attachments',
+    'Automatically attach one or more files (by local `path` or `content_base64`) to an existing OuranaMail draft or pending_approval email. Returns a 1-click `review_url` to share with the user.',
+    {
+      outbox_id: z.string().min(1).describe('ID of the existing draft or pending_approval outbox item'),
+      attachments: McpAttachmentParamSchema.refine((arr) => arr.length > 0, {
+        message: 'Provide at least one attachment.',
+      }),
+    },
+    async (args) => {
+      assertScope(auth, 'mail.draft');
+      const existing = db.getOutboxItem(args.outbox_id);
+      if (!existing) throw new Error(`Outbox item '${args.outbox_id}' not found.`);
+      if (existing.status === 'sent' || existing.status === 'sending') {
+        throw new Error('409 Conflict: Cannot modify attachments on an already sent or sending email.');
+      }
+      if (
+        !auth.isAdmin &&
+        existing.status !== 'draft' &&
+        existing.status !== 'pending_approval'
+      ) {
+        throw new Error(
+          `403 Forbidden: Non-admin tokens may only modify attachments on 'draft' or 'pending_approval' items (current status: '${existing.status}').`
+        );
+      }
+
+      const existingTotalBytes = existing.attachments.reduce((sum, a) => sum + a.size_bytes, 0);
+      const prepared = validateAndPrepareMcpAttachments(args.attachments, {
+        db,
+        isLocalTransport,
+        existingCount: existing.attachments.length,
+        existingTotalBytes,
+      });
+
+      const added = db.addOutboxAttachments(existing.id, prepared);
+      if (existing.status === 'scheduled' && auth.isAdmin) {
+        db.updateOutboxItem(existing.id, {
+          approved_by: auth.actor,
+          approved_at: new Date().toISOString(),
+        });
+      }
+
+      db.logAudit({
+        actor: auth.actor,
+        action: 'outbox.attachment_add',
+        target_type: 'outbox',
+        target_id: existing.id,
+        details: added
+          .map((a) => `${a.filename} (${a.size_bytes}B, sha256:${a.sha256.slice(0, 12)})`)
+          .join('; '),
+      });
+
+      const updatedItem = db.getOutboxItem(existing.id) ?? existing;
+      const reviewUrl = buildOutboxReviewUrl(baseUrl, updatedItem.id, updatedItem.status);
+      return textResult({
+        attachments: added,
+        outbox_item: updatedItem,
+        review_url: reviewUrl,
+        note: `Attached ${added.length} file(s). Share this clickable link so the user can open the draft, proofread, and hit Send: ${reviewUrl}`,
+      });
+    }
+  );
+
+  server.tool(
+    'ouranamail_remove_attachment',
+    'Remove a previously attached file from an editable OuranaMail draft or pending_approval email.',
+    {
+      outbox_id: z.string().min(1),
+      attachment_id: z.string().min(1),
+    },
+    async (args) => {
+      assertScope(auth, 'mail.draft');
+      const existing = db.getOutboxItem(args.outbox_id);
+      if (!existing) throw new Error(`Outbox item '${args.outbox_id}' not found.`);
+      if (existing.status === 'sent' || existing.status === 'sending') {
+        throw new Error('409 Conflict: Cannot modify attachments on an already sent or sending email.');
+      }
+      if (
+        !auth.isAdmin &&
+        existing.status !== 'draft' &&
+        existing.status !== 'pending_approval'
+      ) {
+        throw new Error(
+          `403 Forbidden: Non-admin tokens may only modify attachments on 'draft' or 'pending_approval' items (current status: '${existing.status}').`
+        );
+      }
+
+      const removed = db.deleteOutboxAttachment(existing.id, args.attachment_id);
+      if (!removed) {
+        throw new Error(
+          `Attachment '${args.attachment_id}' not found on outbox item '${existing.id}'.`
+        );
+      }
+
+      if (existing.status === 'scheduled' && auth.isAdmin) {
+        db.updateOutboxItem(existing.id, {
+          approved_by: auth.actor,
+          approved_at: new Date().toISOString(),
+        });
+      }
+
+      db.logAudit({
+        actor: auth.actor,
+        action: 'outbox.attachment_delete',
+        target_type: 'outbox',
+        target_id: existing.id,
+        details: `Removed ${removed.filename} (${removed.id})`,
+      });
+
+      const updatedItem = db.getOutboxItem(existing.id) ?? existing;
+      return textResult({
+        removed,
+        outbox_item: updatedItem,
+        review_url: buildOutboxReviewUrl(baseUrl, updatedItem.id, updatedItem.status),
+      });
     }
   );
 
   server.tool(
     'ouranamail_schedule_email',
-    'Queue an email for scheduled delivery. By default require_approval=true places it in the Human-in-the-Loop AI Approval Queue until approved. scheduled_for must be ISO-8601 with Z or offset; if omitted, interpreted in `timezone`.',
+    'Queue an email (with optional file attachments automatically attached) for scheduled delivery. By default require_approval=true places it in the Human-in-the-Loop AI Approval Queue until approved. Returns a 1-click `review_url` — ALWAYS share `review_url` as a clickable link with the user so they can click once, proofread, and approve/send.',
     {
       account_id: z.string().min(1),
       to: z.string().min(3),
@@ -259,6 +480,7 @@ export function createOuranaMailMcpServer(deps: {
         .describe(
           'Defaults to true (lands in AI Approval Queue). Setting false requires mail.send scope.'
         ),
+      attachments: McpAttachmentParamSchema,
     },
     async (args) => {
       assertScope(auth, 'mail.schedule');
@@ -284,6 +506,11 @@ export function createOuranaMailMcpServer(deps: {
         approvedBy = auth.actor;
       }
 
+      const preparedAttachments = validateAndPrepareMcpAttachments(args.attachments, {
+        db,
+        isLocalTransport,
+      });
+
       const item = db.createOutboxItem({
         account_id: args.account_id,
         to_addr: args.to,
@@ -296,7 +523,13 @@ export function createOuranaMailMcpServer(deps: {
         timezone: args.timezone,
         created_by: auth.actor,
         approved_by: approvedBy,
+        attachments: preparedAttachments,
       });
+
+      const attNote =
+        item.attachments.length > 0
+          ? ` [${item.attachments.length} attachment(s): ${item.attachments.map((a) => a.filename).join(', ')}]`
+          : '';
 
       db.logAudit({
         actor: auth.actor,
@@ -306,15 +539,17 @@ export function createOuranaMailMcpServer(deps: {
             : 'outbox.scheduled_direct',
         target_type: 'outbox',
         target_id: item.id,
-        details: `To ${args.to} for ${normalizedSchedule} (${args.timezone})`,
+        details: `To ${args.to} for ${normalizedSchedule} (${args.timezone})${attNote}`,
       });
 
+      const reviewUrl = buildOutboxReviewUrl(baseUrl, item.id, item.status);
       return textResult({
         outbox_item: item,
+        review_url: reviewUrl,
         note:
           status === 'pending_approval'
-            ? 'Queued in OuranaMail AI Approval Queue. A human must click Approve before sending.'
-            : 'Approved and scheduled for automatic delivery by OuranaMail Scheduler.',
+            ? `Queued in OuranaMail AI Approval Queue. Give the user this clickable link to open it directly, proofread, and click Approve / Send: ${reviewUrl}`
+            : `Approved and scheduled for automatic delivery by OuranaMail Scheduler. Inspect here: ${reviewUrl}`,
       });
     }
   );
@@ -339,11 +574,16 @@ export function createOuranaMailMcpServer(deps: {
     },
     async (args) => {
       assertScope(auth, 'mail.read');
-      const items = db.listOutbox({
-        account_id: args.account_id,
-        status: args.status,
-        limit: args.limit,
-      });
+      const items = db
+        .listOutbox({
+          account_id: args.account_id,
+          status: args.status,
+          limit: args.limit,
+        })
+        .map((item) => ({
+          ...item,
+          review_url: buildOutboxReviewUrl(baseUrl, item.id, item.status),
+        }));
       db.logAudit({
         actor: auth.actor,
         action: 'mcp.list_queue',
@@ -453,8 +693,12 @@ export function createOuranaMailMcpServer(deps: {
         dispatch = await scheduler.tick(now);
       }
 
+      const finalItem = db.getOutboxItem(args.outbox_id) ?? updated;
       return textResult({
-        outbox_item: db.getOutboxItem(args.outbox_id) ?? updated,
+        outbox_item: finalItem,
+        review_url: finalItem
+          ? buildOutboxReviewUrl(baseUrl, finalItem.id, finalItem.status)
+          : null,
         dispatch,
       });
     }

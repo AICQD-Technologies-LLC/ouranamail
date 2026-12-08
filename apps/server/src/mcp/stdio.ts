@@ -1,4 +1,4 @@
-import { loadRepoEnv, resolveDbPath } from '../config/env.js';
+import { loadRepoEnv, resolveDbPath, resolvePublicBaseUrl } from '../config/env.js';
 import { getMasterKey } from '../crypto/secrets.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { OuranaMailDB } from '../db/database.js';
@@ -39,7 +39,14 @@ async function main() {
     };
   }
 
-  const server = createOuranaMailMcpServer({ db, mailEngine, scheduler, auth });
+  const server = createOuranaMailMcpServer({
+    db,
+    mailEngine,
+    scheduler,
+    auth,
+    isLocalTransport: true,
+    publicUrl: resolvePublicBaseUrl(),
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

@@ -64,3 +64,11 @@ Both the HTTP server and the stdio MCP process automatically load `<repo>/.env` 
   }
 }
 ```
+
+---
+
+## 4. Automatic Attachments & 1-Click Draft Review Links
+
+- **Automatic attachments:** `ouranamail_create_draft`, `ouranamail_schedule_email`, and `ouranamail_add_attachments` accept an `attachments` array. Local agents can pass `{ "path": "/abs/path/to/file.pdf" }` (or `{ "filename": "file.pdf", "content_base64": "..." }` for remote clients). Files are copied into immutable storage under `data/attachments/` so the human sees the exact snapshot that SMTP will send.
+- **1-click review deep links:** Every draft, scheduled proposal, attachment update, and queue listing returns a direct `review_url` (for example `http://127.0.0.1:4545/?view=drafts&outbox=out_...`). AI agents are instructed to include `review_url` as a clickable link so the user simply clicks once, proofreads the draft and attached files, and hits **Send Now** or **Approve & Schedule**.
+

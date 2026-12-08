@@ -1,8 +1,10 @@
 import {
+  AttachmentUploadInput,
   AuditLogRecord,
   AutostartStatus,
   HealthInfo,
   MessageRecord,
+  OutboxAttachment,
   OutboxRecord,
   PublicAccount,
   PublicApiToken,
@@ -78,6 +80,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function fileToBase64Attachment(file: File): Promise<AttachmentUploadInput> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+      resolve({
+        filename: file.name,
+        content_base64: base64,
+        content_type: file.type || undefined,
+      });
+    };
+    reader.onerror = () => reject(new Error(`Failed to read file '${file.name}'`));
+    reader.readAsDataURL(file);
+  });
+}
+
 export const api = {
   health: () => request<HealthInfo>('/api/health'),
 
@@ -138,11 +164,49 @@ export const api = {
     mode: 'draft' | 'propose' | 'schedule' | 'send_now';
     scheduled_for?: string | null;
     timezone?: string;
+    attachments?: AttachmentUploadInput[];
   }) =>
     request<{ item: OutboxRecord }>('/api/outbox', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  addOutboxAttachments: (outboxId: string, attachments: AttachmentUploadInput[]) =>
+    request<{ attachments: OutboxAttachment[]; item: OutboxRecord }>(
+      `/api/outbox/${outboxId}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ attachments }),
+      }
+    ),
+  deleteOutboxAttachment: (outboxId: string, attachmentId: string) =>
+    request<{ ok: boolean; removed: OutboxAttachment; item: OutboxRecord }>(
+      `/api/outbox/${outboxId}/attachments/${attachmentId}`,
+      { method: 'DELETE' }
+    ),
+  fetchAttachmentBlob: async (
+    outboxId: string,
+    attachmentId: string,
+    inline = false
+  ): Promise<Blob> => {
+    const headers: Record<string, string> = {};
+    const adminToken = getStoredAdminToken();
+    if (adminToken) {
+      headers['X-Admin-Token'] = adminToken;
+    }
+    const qs = inline ? '?inline=1' : '';
+    const res = await fetch(
+      `/api/outbox/${outboxId}/attachments/${attachmentId}/download${qs}`,
+      { headers }
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(
+        data.error || `Failed to download attachment (${res.status})`,
+        res.status
+      );
+    }
+    return res.blob();
+  },
   updateOutbox: (
     id: string,
     payload: Partial<{

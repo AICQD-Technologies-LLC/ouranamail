@@ -67,6 +67,20 @@ export interface MessageRecord {
   created_at: string;
 }
 
+export interface OutboxAttachment {
+  id: string;
+  outbox_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface OutboxAttachmentRecord extends OutboxAttachment {
+  storage_path: string;
+}
+
 export interface OutboxRecord {
   id: string;
   account_id: string;
@@ -87,6 +101,7 @@ export interface OutboxRecord {
   error_message: string | null;
   attempt_count: number;
   next_attempt_at: string | null;
+  attachments: OutboxAttachment[];
   created_at: string;
   updated_at: string;
 }

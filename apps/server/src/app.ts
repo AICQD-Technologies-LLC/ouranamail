@@ -3,7 +3,7 @@ import path from 'node:path';
 import express, { Request, Response, NextFunction } from 'express';
 import helmet from 'helmet';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { resolveAuthFromHeaders } from './auth/middleware.js';
+import { isLoopbackAddress, resolveAuthFromHeaders } from './auth/middleware.js';
 import { resolveDbPath } from './config/env.js';
 import { OuranaMailDB } from './db/database.js';
 import { ImapSmtpMailEngine, MailEngine } from './mail/engine.js';
@@ -138,7 +138,7 @@ export function createApp(options?: {
     next();
   });
 
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   // REST API
   app.use(
@@ -149,6 +149,7 @@ export function createApp(options?: {
       scheduler,
       adminToken: options?.adminToken,
       nodeEnv: options?.nodeEnv,
+      publicUrl: options?.publicUrl,
       system: options?.system,
     })
   );
@@ -173,7 +174,19 @@ export function createApp(options?: {
         return;
       }
 
-      const server = createOuranaMailMcpServer({ db, mailEngine, scheduler, auth });
+      const isLocalTransport =
+        isLoopbackAddress(req.socket?.remoteAddress) &&
+        !req.headers['x-forwarded-for'] &&
+        !req.headers.forwarded;
+
+      const server = createOuranaMailMcpServer({
+        db,
+        mailEngine,
+        scheduler,
+        auth,
+        isLocalTransport,
+        publicUrl: options?.publicUrl,
+      });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });

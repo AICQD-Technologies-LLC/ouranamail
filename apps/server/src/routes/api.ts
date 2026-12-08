@@ -1,16 +1,32 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Request, Response, NextFunction, RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import {
   createAuthMiddleware,
+  isLoopbackAddress,
   requireAdmin,
   requireScope,
 } from '../auth/middleware.js';
+import {
+  AttachmentError,
+  AttachmentInputSchema,
+  buildContentDisposition,
+  MAX_ATTACHMENTS_PER_EMAIL,
+  prepareAttachments,
+  PreparedAttachment,
+  SAFE_INLINE_PREVIEW_MIMES,
+} from '../attachments/store.js';
 import { OuranaMailDB } from '../db/database.js';
 import { MailEngine } from '../mail/engine.js';
 import { ScheduleSendWorker } from '../scheduler/worker.js';
 import { ALL_SCOPES, OutboxStatus, TokenScope } from '../types.js';
-import { getRepoRoot, getServerVersion } from '../config/env.js';
+import {
+  buildOutboxReviewUrl,
+  getRepoRoot,
+  getServerVersion,
+  resolvePublicBaseUrl,
+} from '../config/env.js';
 import {
   AutostartStatus,
   getAutostartStatusForRepo,
@@ -56,6 +72,12 @@ const CreateAccountSchema = z.object({
   password: z.string().min(1),
 });
 
+function isDirectLocalHttpRequest(req: Request): boolean {
+  if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
+  return true;
+}
+
 const CreateOutboxSchema = z.object({
   account_id: z.string().min(1),
   to_addr: z.string().min(3),
@@ -67,7 +89,15 @@ const CreateOutboxSchema = z.object({
   mode: z.enum(['draft', 'propose', 'schedule', 'send_now']).default('draft'),
   scheduled_for: RawOptionalScheduledForSchema,
   timezone: IanaTimeZoneSchema.optional().default(DEFAULT_TIMEZONE),
+  attachments: z.array(AttachmentInputSchema).max(MAX_ATTACHMENTS_PER_EMAIL).optional().default([]),
 });
+
+const AddAttachmentsPayloadSchema = z.union([
+  z.object({
+    attachments: z.array(AttachmentInputSchema).min(1).max(MAX_ATTACHMENTS_PER_EMAIL),
+  }),
+  AttachmentInputSchema,
+]);
 
 const UpdateOutboxSchema = z.object({
   to_addr: z.string().min(3).optional(),
@@ -117,9 +147,11 @@ export function createApiRouter(deps: {
   scheduler: ScheduleSendWorker;
   adminToken?: string;
   nodeEnv?: string;
+  publicUrl?: string;
   system?: Partial<SystemControls>;
 }): Router {
   const { db, mailEngine, scheduler, adminToken, nodeEnv } = deps;
+  const publicBaseUrl = resolvePublicBaseUrl(deps.publicUrl);
   const instanceNonce =
     deps.system?.instanceNonce ||
     (process.env.OURANAMAIL_INSTANCE_NONCE || '').trim() ||
@@ -374,6 +406,22 @@ export function createApiRouter(deps: {
         approvedBy = auth.actor;
       }
 
+      let preparedAttachments: PreparedAttachment[] = [];
+      if (data.attachments.length > 0) {
+        try {
+          preparedAttachments = prepareAttachments(data.attachments, {
+            isLocalRequest: isDirectLocalHttpRequest(req),
+            blockedDirs: [db.getDbDir(), db.getAttachmentsDir()],
+          });
+        } catch (err) {
+          if (err instanceof AttachmentError) {
+            res.status(err.status).json({ error: err.message });
+            return;
+          }
+          throw err;
+        }
+      }
+
       const item = db.createOutboxItem({
         account_id: data.account_id,
         to_addr: data.to_addr,
@@ -387,21 +435,31 @@ export function createApiRouter(deps: {
         timezone: data.timezone,
         created_by: auth.actor,
         approved_by: approvedBy,
+        attachments: preparedAttachments,
       });
+
+      const attNote =
+        item.attachments.length > 0
+          ? ` [${item.attachments.length} attachment(s): ${item.attachments.map((a) => a.filename).join(', ')}]`
+          : '';
 
       db.logAudit({
         actor: auth.actor,
         action: `outbox.${data.mode}`,
         target_type: 'outbox',
         target_id: item.id,
-        details: `To ${data.to_addr}: ${data.subject}`,
+        details: `To ${data.to_addr}: ${data.subject}${attNote}`,
       });
 
       if (data.mode === 'send_now') {
         await scheduler.tick();
       }
 
-      res.status(201).json({ item: db.getOutboxItem(item.id) ?? item });
+      const finalItem = db.getOutboxItem(item.id) ?? item;
+      res.status(201).json({
+        item: finalItem,
+        review_url: buildOutboxReviewUrl(publicBaseUrl, finalItem.id, finalItem.status),
+      });
     })
   );
 
@@ -675,6 +733,183 @@ export function createApiRouter(deps: {
       details: existing ? `Deleted outbox item to ${existing.to_addr}: ${existing.subject}` : '',
     });
     res.json({ ok: true });
+  });
+
+  // ---------- Outbox Attachments ----------
+
+  router.get('/outbox/:id/attachments', requireScope('mail.read'), (req, res) => {
+    const existing = db.getOutboxItem(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: 'Outbox item not found' });
+      return;
+    }
+    res.json({ attachments: existing.attachments });
+  });
+
+  router.post('/outbox/:id/attachments', requireScope('mail.draft'), (req, res) => {
+    const parsed = AddAttachmentsPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid attachment payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const existing = db.getOutboxItem(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: 'Outbox item not found' });
+      return;
+    }
+    if (existing.status === 'sent' || existing.status === 'sending') {
+      res.status(409).json({ error: 'Cannot modify attachments on an already sent or sending email.' });
+      return;
+    }
+
+    const auth = req.ouranaAuth!;
+    if (
+      !auth.isAdmin &&
+      existing.status !== 'draft' &&
+      existing.status !== 'pending_approval'
+    ) {
+      res.status(403).json({
+        error: `Non-admin tokens may only modify attachments on 'draft' or 'pending_approval' items (current status: '${existing.status}').`,
+      });
+      return;
+    }
+
+    const rawInputs =
+      'attachments' in parsed.data ? parsed.data.attachments : [parsed.data];
+
+    const existingTotalBytes = existing.attachments.reduce((sum, a) => sum + a.size_bytes, 0);
+
+    let prepared: PreparedAttachment[];
+    try {
+      prepared = prepareAttachments(rawInputs, {
+        isLocalRequest: isDirectLocalHttpRequest(req),
+        blockedDirs: [db.getDbDir(), db.getAttachmentsDir()],
+        existingCount: existing.attachments.length,
+        existingTotalBytes,
+      });
+    } catch (err) {
+      if (err instanceof AttachmentError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+
+    let added;
+    try {
+      added = db.addOutboxAttachments(existing.id, prepared);
+    } catch (err) {
+      if (err instanceof AttachmentError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+
+    if (existing.status === 'scheduled' && auth.isAdmin) {
+      db.updateOutboxItem(existing.id, {
+        approved_by: auth.actor,
+        approved_at: new Date().toISOString(),
+      });
+    }
+
+    db.logAudit({
+      actor: auth.actor,
+      action: 'outbox.attachment_add',
+      target_type: 'outbox',
+      target_id: existing.id,
+      details: added
+        .map((a) => `${a.filename} (${a.size_bytes}B, sha256:${a.sha256.slice(0, 12)})`)
+        .join('; '),
+    });
+
+    const finalItem = db.getOutboxItem(existing.id) ?? existing;
+    res.status(201).json({
+      attachments: added,
+      item: finalItem,
+      review_url: buildOutboxReviewUrl(publicBaseUrl, finalItem.id, finalItem.status),
+    });
+  });
+
+  router.get('/outbox/:id/attachments/:attId/download', requireScope('mail.read'), (req, res) => {
+    const outboxId = String(req.params.id);
+    const attId = String(req.params.attId);
+    const att = db.getOutboxAttachmentInternal(outboxId, attId);
+    if (!att || !fs.existsSync(att.storage_path)) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    const wantInline = req.query.inline === '1' || req.query.inline === 'true';
+    const allowInline = wantInline && SAFE_INLINE_PREVIEW_MIMES.has(att.content_type);
+
+    res.setHeader('Content-Type', att.content_type);
+    res.setHeader('Content-Length', String(att.size_bytes));
+    res.setHeader('Content-Disposition', buildContentDisposition(att.filename, allowInline));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    const stream = fs.createReadStream(att.storage_path);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to read attachment from storage' });
+      } else {
+        res.end();
+      }
+    });
+    stream.pipe(res);
+  });
+
+  router.delete('/outbox/:id/attachments/:attId', requireScope('mail.draft'), (req, res) => {
+    const existing = db.getOutboxItem(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: 'Outbox item not found' });
+      return;
+    }
+    if (existing.status === 'sent' || existing.status === 'sending') {
+      res.status(409).json({ error: 'Cannot modify attachments on an already sent or sending email.' });
+      return;
+    }
+
+    const auth = req.ouranaAuth!;
+    if (
+      !auth.isAdmin &&
+      existing.status !== 'draft' &&
+      existing.status !== 'pending_approval'
+    ) {
+      res.status(403).json({
+        error: `Non-admin tokens may only modify attachments on 'draft' or 'pending_approval' items (current status: '${existing.status}').`,
+      });
+      return;
+    }
+
+    const removed = db.deleteOutboxAttachment(existing.id, String(req.params.attId));
+    if (!removed) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    if (existing.status === 'scheduled' && auth.isAdmin) {
+      db.updateOutboxItem(existing.id, {
+        approved_by: auth.actor,
+        approved_at: new Date().toISOString(),
+      });
+    }
+
+    db.logAudit({
+      actor: auth.actor,
+      action: 'outbox.attachment_delete',
+      target_type: 'outbox',
+      target_id: existing.id,
+      details: `Removed ${removed.filename} (${removed.id})`,
+    });
+
+    res.json({
+      ok: true,
+      removed,
+      item: db.getOutboxItem(existing.id),
+    });
   });
 
   router.post(

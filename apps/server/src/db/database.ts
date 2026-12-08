@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +8,8 @@ import {
   ApiTokenRecord,
   AuditLogRecord,
   MessageRecord,
+  OutboxAttachment,
+  OutboxAttachmentRecord,
   OutboxRecord,
   OutboxStatus,
   PublicAccount,
@@ -14,23 +17,55 @@ import {
   TokenScope,
 } from '../types.js';
 import { encryptSecret, generateApiToken, hashApiToken } from '../crypto/secrets.js';
+import {
+  AttachmentError,
+  getMaxTotalAttachmentBytes,
+  MAX_ATTACHMENTS_PER_EMAIL,
+  PreparedAttachment,
+  removeAttachmentFile,
+  removeOutboxAttachmentsDir,
+  writeAttachmentFile,
+} from '../attachments/store.js';
+
+type OutboxRow = Omit<OutboxRecord, 'attachments'>;
 
 export const STUCK_SENDING_ERROR_MESSAGE =
   'Interrupted during send; not retried automatically to avoid duplicates. Review and re-approve.';
 
 export class OuranaMailDB {
   public readonly db: DatabaseSync;
+  private readonly dbDir: string | null;
+  private readonly attachmentsDir: string;
+  private readonly cleanupAttachmentsOnClose: boolean;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { attachmentsDir?: string }) {
     if (dbPath !== ':memory:') {
-      const dir = path.dirname(dbPath);
+      const resolved = path.resolve(dbPath);
+      const dir = path.dirname(resolved);
       fs.mkdirSync(dir, { recursive: true });
+      this.dbDir = dir;
+      this.attachmentsDir = options?.attachmentsDir ?? path.join(dir, 'attachments');
+      this.cleanupAttachmentsOnClose = false;
+    } else {
+      this.dbDir = null;
+      this.attachmentsDir =
+        options?.attachmentsDir ??
+        path.join(os.tmpdir(), `ouranamail-att-${crypto.randomUUID().slice(0, 12)}`);
+      this.cleanupAttachmentsOnClose = !options?.attachmentsDir;
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+  }
+
+  public getAttachmentsDir(): string {
+    return this.attachmentsDir;
+  }
+
+  public getDbDir(): string | null {
+    return this.dbDir;
   }
 
   private migrate(): void {
@@ -101,6 +136,20 @@ export class OuranaMailDB {
       CREATE INDEX IF NOT EXISTS idx_outbox_status_sched
         ON outbox(status, scheduled_for);
 
+      CREATE TABLE IF NOT EXISTS outbox_attachments (
+        id TEXT PRIMARY KEY,
+        outbox_id TEXT NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        storage_path TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_outbox_attachments_outbox
+        ON outbox_attachments(outbox_id, created_at ASC);
+
       CREATE TABLE IF NOT EXISTS api_tokens (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -170,6 +219,13 @@ export class OuranaMailDB {
 
   public close(): void {
     this.db.close();
+    if (this.cleanupAttachmentsOnClose) {
+      try {
+        fs.rmSync(this.attachmentsDir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp dir cleanup errors
+      }
+    }
   }
 
   // ---------- Accounts ----------
@@ -249,8 +305,17 @@ export class OuranaMailDB {
   }
 
   public deleteAccount(id: string): boolean {
+    const outboxRows = this.db
+      .prepare('SELECT id FROM outbox WHERE account_id = ?')
+      .all(id) as unknown as Array<{ id: string }>;
     const res = this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) > 0) {
+      for (const row of outboxRows) {
+        removeOutboxAttachmentsDir(this.attachmentsDir, row.id);
+      }
+      return true;
+    }
+    return false;
   }
 
   public markAccountSynced(id: string): void {
@@ -381,6 +446,195 @@ export class OuranaMailDB {
 
   // ---------- Outbox (Drafts / AI Approvals / Scheduled / Sent) ----------
 
+  private toPublicAttachment(row: OutboxAttachmentRecord): OutboxAttachment {
+    return {
+      id: row.id,
+      outbox_id: row.outbox_id,
+      filename: row.filename,
+      content_type: row.content_type,
+      size_bytes: row.size_bytes,
+      sha256: row.sha256,
+      created_at: row.created_at,
+    };
+  }
+
+  private hydrateOutboxRows(rows: OutboxRow[]): OutboxRecord[] {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => '?').join(', ');
+    const attRows = this.db
+      .prepare(
+        `SELECT * FROM outbox_attachments WHERE outbox_id IN (${placeholders}) ORDER BY created_at ASC`
+      )
+      .all(...ids) as unknown as OutboxAttachmentRecord[];
+
+    const byOutbox = new Map<string, OutboxAttachment[]>();
+    for (const att of attRows) {
+      const list = byOutbox.get(att.outbox_id);
+      const pub = this.toPublicAttachment(att);
+      if (list) {
+        list.push(pub);
+      } else {
+        byOutbox.set(att.outbox_id, [pub]);
+      }
+    }
+
+    return rows.map((row) => ({
+      ...row,
+      attachments: byOutbox.get(row.id) ?? [],
+    }));
+  }
+
+  private nextMonotonicTimestamp(previousIso: string): string {
+    const nowMs = Date.now();
+    const prevMs = Date.parse(previousIso);
+    const nextMs = Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs;
+    return new Date(nextMs).toISOString();
+  }
+
+  public listOutboxAttachments(outboxId: string): OutboxAttachment[] {
+    return this.getOutboxAttachmentsInternal(outboxId).map((r) =>
+      this.toPublicAttachment(r)
+    );
+  }
+
+  public getOutboxAttachmentsInternal(outboxId: string): OutboxAttachmentRecord[] {
+    return this.db
+      .prepare(
+        'SELECT * FROM outbox_attachments WHERE outbox_id = ? ORDER BY created_at ASC'
+      )
+      .all(outboxId) as unknown as OutboxAttachmentRecord[];
+  }
+
+  public getOutboxAttachmentInternal(
+    outboxId: string,
+    attachmentId: string
+  ): OutboxAttachmentRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM outbox_attachments WHERE outbox_id = ? AND id = ?')
+      .get(outboxId, attachmentId) as unknown as OutboxAttachmentRecord | undefined;
+    return row ?? null;
+  }
+
+  public addOutboxAttachments(
+    outboxId: string,
+    prepared: PreparedAttachment[],
+    opts?: { touchUpdatedAt?: boolean }
+  ): OutboxAttachment[] {
+    const existingItem = this.db
+      .prepare('SELECT id, updated_at FROM outbox WHERE id = ?')
+      .get(outboxId) as unknown as { id: string; updated_at: string } | undefined;
+    if (!existingItem) {
+      throw new AttachmentError(404, `Outbox item '${outboxId}' not found.`);
+    }
+    if (prepared.length === 0) return [];
+
+    const existingAtts = this.getOutboxAttachmentsInternal(outboxId);
+    const maxTotal = getMaxTotalAttachmentBytes();
+    if (existingAtts.length + prepared.length > MAX_ATTACHMENTS_PER_EMAIL) {
+      throw new AttachmentError(
+        400,
+        `Too many attachments: maximum is ${MAX_ATTACHMENTS_PER_EMAIL} per email.`
+      );
+    }
+    const existingBytes = existingAtts.reduce((sum, a) => sum + a.size_bytes, 0);
+    const incomingBytes = prepared.reduce((sum, a) => sum + a.size_bytes, 0);
+    if (existingBytes + incomingBytes > maxTotal) {
+      throw new AttachmentError(
+        413,
+        `Total attachment size exceeds maximum limit of ${maxTotal} bytes per email.`
+      );
+    }
+
+    const writtenPaths: string[] = [];
+    const created: OutboxAttachment[] = [];
+    const insertStmt = this.db.prepare(
+      `INSERT INTO outbox_attachments (
+        id, outbox_id, filename, content_type, size_bytes, sha256, storage_path, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      const now = new Date().toISOString();
+      for (const att of prepared) {
+        const attId = `att_${crypto.randomUUID().slice(0, 12)}`;
+        const diskPath = writeAttachmentFile(
+          this.attachmentsDir,
+          outboxId,
+          attId,
+          att.filename,
+          att.buffer
+        );
+        writtenPaths.push(diskPath);
+        insertStmt.run(
+          attId,
+          outboxId,
+          att.filename,
+          att.content_type,
+          att.size_bytes,
+          att.sha256,
+          diskPath,
+          now
+        );
+        created.push({
+          id: attId,
+          outbox_id: outboxId,
+          filename: att.filename,
+          content_type: att.content_type,
+          size_bytes: att.size_bytes,
+          sha256: att.sha256,
+          created_at: now,
+        });
+      }
+
+      if (opts?.touchUpdatedAt !== false) {
+        const bumped = this.nextMonotonicTimestamp(existingItem.updated_at);
+        this.db
+          .prepare('UPDATE outbox SET updated_at = ? WHERE id = ?')
+          .run(bumped, outboxId);
+      }
+      this.db.exec('COMMIT');
+      return created;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors
+      }
+      for (const p of writtenPaths) {
+        removeAttachmentFile(p);
+      }
+      throw err;
+    }
+  }
+
+  public deleteOutboxAttachment(
+    outboxId: string,
+    attachmentId: string
+  ): OutboxAttachment | null {
+    const existingItem = this.db
+      .prepare('SELECT id, updated_at FROM outbox WHERE id = ?')
+      .get(outboxId) as unknown as { id: string; updated_at: string } | undefined;
+    if (!existingItem) return null;
+
+    const existing = this.getOutboxAttachmentInternal(outboxId, attachmentId);
+    if (!existing) return null;
+
+    const res = this.db
+      .prepare('DELETE FROM outbox_attachments WHERE outbox_id = ? AND id = ?')
+      .run(outboxId, attachmentId);
+    if (Number(res.changes) === 0) return null;
+
+    removeAttachmentFile(existing.storage_path);
+    const bumped = this.nextMonotonicTimestamp(existingItem.updated_at);
+    this.db
+      .prepare('UPDATE outbox SET updated_at = ? WHERE id = ?')
+      .run(bumped, outboxId);
+
+    return this.toPublicAttachment(existing);
+  }
+
   public createOutboxItem(input: {
     account_id: string;
     to_addr: string;
@@ -394,6 +648,7 @@ export class OuranaMailDB {
     timezone?: string;
     created_by: string;
     approved_by?: string | null;
+    attachments?: PreparedAttachment[];
   }): OutboxRecord {
     const id = `out_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
@@ -429,14 +684,28 @@ export class OuranaMailDB {
         now,
         now
       );
+
+    if (input.attachments && input.attachments.length > 0) {
+      try {
+        this.addOutboxAttachments(id, input.attachments, { touchUpdatedAt: false });
+      } catch (err) {
+        this.deleteOutboxItem(id);
+        throw err;
+      }
+    }
+
     return this.getOutboxItem(id)!;
   }
 
   public getOutboxItem(id: string): OutboxRecord | null {
     const row = this.db
       .prepare('SELECT * FROM outbox WHERE id = ?')
-      .get(id) as unknown as OutboxRecord | undefined;
-    return row ?? null;
+      .get(id) as unknown as OutboxRow | undefined;
+    if (!row) return null;
+    return {
+      ...row,
+      attachments: this.listOutboxAttachments(row.id),
+    };
   }
 
   public listOutbox(opts?: {
@@ -464,9 +733,10 @@ export class OuranaMailDB {
     const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 300);
     params.push(limit);
 
-    return this.db
+    const rows = this.db
       .prepare(`SELECT * FROM outbox ${where} ORDER BY created_at DESC LIMIT ?`)
-      .all(...params) as unknown as OutboxRecord[];
+      .all(...params) as unknown as OutboxRow[];
+    return this.hydrateOutboxRows(rows);
   }
 
   public updateOutboxItem(
@@ -548,7 +818,11 @@ export class OuranaMailDB {
 
   public deleteOutboxItem(id: string): boolean {
     const res = this.db.prepare('DELETE FROM outbox WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) > 0) {
+      removeOutboxAttachmentsDir(this.attachmentsDir, id);
+      return true;
+    }
+    return false;
   }
 
   public recoverStuckSendingEmails(
@@ -594,9 +868,9 @@ export class OuranaMailDB {
          ORDER BY COALESCE(next_attempt_at, scheduled_for) ASC
          LIMIT 20`
       )
-      .all(nowIso, nowIso) as unknown as OutboxRecord[];
+      .all(nowIso, nowIso) as unknown as OutboxRow[];
 
-    const claimed: OutboxRecord[] = [];
+    const claimedRows: OutboxRow[] = [];
     for (const item of due) {
       const res = this.db
         .prepare(
@@ -604,10 +878,10 @@ export class OuranaMailDB {
         )
         .run(nowIso, item.id);
       if (Number(res.changes) === 1) {
-        claimed.push({ ...item, status: 'sending', updated_at: nowIso });
+        claimedRows.push({ ...item, status: 'sending', updated_at: nowIso });
       }
     }
-    return claimed;
+    return this.hydrateOutboxRows(claimedRows);
   }
 
   // ---------- Scoped API / MCP Tokens ----------

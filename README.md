@@ -13,7 +13,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 **OuranaMail** gives you:
 - **Any IMAP/SMTP Mailbox, Day 1:** Connect custom-domain mailboxes, Heartland Web Hosting, Fastmail, iCloud, Gmail (App Passwords), or any host that allows IMAP/SMTP password sign-in, with **AES-256-GCM encrypted credentials** at rest. *(Microsoft 365 / Exchange Online requires OAuth for IMAP and SMTP and is not supported yet.)*
 - **Universal AI Plug-In Layer (MCP + REST):** Built-in **Model Context Protocol (MCP)** server (`Streamable HTTP /mcp` and `stdio`) for Antigravity, Claude, Cursor, or any MCP-compatible agent with granular scoped Bearer tokens (`mail.read`, `mail.draft`, `mail.schedule`, `mail.send`).
-- **Human-in-the-Loop Safety Gate:** AI agents can read threads, draft replies, and queue timezone-aware scheduled sends—landing in your **AI Approval Queue** by default until you click **Approve**.
+- **Human-in-the-Loop Safety Gate & 1-Click Deep Links:** AI agents can read threads, draft replies with **automatic file attachments**, and queue timezone-aware scheduled sends—returning a direct `review_url` so you simply click once to open that exact draft (with attachments already attached), proofread, and click **Send Now** or **Approve**.
 - **True Server-Side Schedule Send:** Reliable background scheduler with IANA timezone conversion, stuck-send recovery, and transient SMTP retries (1m / 5m / 15m backoff) even when your browser or AI tool is closed.
 - **Zero-Compile Setup:** Powered by Node.js's built-in `node:sqlite` (`22.13+` / `24 LTS`)—no C++ build tools required on Windows, macOS, or Linux.
 
@@ -41,7 +41,7 @@ Most AI email apps lock you into a single vendor's AI model, lack server-side sc
 The installer checks the zip against `checksums.txt` from the same server; for stronger assurance, compare the hash with the one published in the GitHub release notes.
 
 ### Option 2: Double-Click Launch (After Downloading `.zip` from `mail.aicqd.com`)
-Unzip `ouranamail-v0.1.6.zip` anywhere, then:
+Unzip `ouranamail-v0.1.7.zip` anywhere, then:
 - **Windows:** Double-click **`start-windows.bat`**
 - **macOS:** Double-click **`Start-OuranaMail.command`** *(first time: right-click -> Open)*
 - **Linux:** Run **`./start-linux.sh`**
